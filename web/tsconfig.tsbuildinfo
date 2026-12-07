@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/api.ts","./src/main.tsx","./src/types.ts","./src/components/addnodemodal.tsx","./src/components/auditdrawer.tsx","./src/components/desktopsettingsmodal.tsx","./src/components/loginscreen.tsx","./src/components/logsdrawer.tsx","./src/components/nodecard.tsx","./src/components/nodesettingsmodal.tsx","./src/hooks/useagyhubws.ts"],"version":"5.8.3"}

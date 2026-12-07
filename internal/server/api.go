@@ -1,0 +1,378 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"net/http"
+	"path"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"agyhub/internal/config"
+	"agyhub/internal/protocol"
+)
+
+// ServerInfo exposes runtime metadata to the Web UI (e.g. for building Add Node commands).
+type ServerInfo struct {
+	Version       string `json:"version"`
+	AgentToken    string `json:"agentToken,omitempty"`
+	Mode          string `json:"mode"`
+	TunnelEnabled bool   `json:"tunnelEnabled"`
+}
+
+// NewHandler creates the root HTTP mux serving REST APIs, WebSocket endpoints,
+// and the embedded React Web UI (with SPA history fallback).
+func NewHandler(hub *Hub, auth *AuthManager, info ServerInfo, uiFS fs.FS) http.Handler {
+	mux := http.NewServeMux()
+	upgrader := websocket.Upgrader{
+		CheckOrigin: func(r *http.Request) bool { return true },
+	}
+
+	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"version": config.Version,
+		})
+	})
+
+	mux.HandleFunc("GET /api/auth/me", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"authRequired":  auth.UIAuthRequired(),
+			"authenticated": auth.IsUIAuthenticated(r),
+		})
+	})
+
+	mux.HandleFunc("POST /api/auth/login", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Password string `json:"password"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+			return
+		}
+		if !auth.VerifyPassword(body.Password) {
+			hub.RecordAudit(AuditLogEntry{
+				Actor:  clientIP(r),
+				Action: "auth.login",
+				OK:     false,
+				Detail: "invalid password",
+			})
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid password"})
+			return
+		}
+		auth.IssueSessionCookie(w, r)
+		hub.RecordAudit(AuditLogEntry{
+			Actor:  clientIP(r),
+			Action: "auth.login",
+			OK:     true,
+		})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("POST /api/auth/logout", func(w http.ResponseWriter, r *http.Request) {
+		auth.ClearSessionCookie(w)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("GET /api/info", auth.RequireUIAuth(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, info)
+	}))
+
+	mux.HandleFunc("GET /api/nodes", auth.RequireUIAuth(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"nodes": hub.ListNodes(),
+		})
+	}))
+
+	mux.HandleFunc("POST /api/nodes/batch", auth.RequireUIAuth(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Action  string   `json:"action"`
+			NodeIDs []string `json:"nodeIds"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+			return
+		}
+		switch body.Action {
+		case protocol.ActionStart, protocol.ActionStop, protocol.ActionRestart, protocol.ActionUpdate:
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "unsupported batch action"})
+			return
+		}
+		timeout := 30 * time.Second
+		if body.Action == protocol.ActionUpdate {
+			timeout = 5 * time.Minute
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), timeout)
+		defer cancel()
+		results := hub.BatchCommand(ctx, body.Action, body.NodeIDs)
+		okCount := 0
+		for _, res := range results {
+			if res.OK {
+				okCount++
+			}
+		}
+		hub.RecordAudit(AuditLogEntry{
+			Actor:  "ui:" + clientIP(r),
+			Action: "batch." + body.Action,
+			OK:     okCount == len(results),
+			Detail: fmt.Sprintf("%d/%d succeeded", okCount, len(results)),
+		})
+		writeJSON(w, http.StatusOK, map[string]any{"results": results})
+	}))
+
+	mux.HandleFunc("POST /api/nodes/{id}/start", auth.RequireUIAuth(handleNodeAction(hub, protocol.ActionStart, 25*time.Second)))
+	mux.HandleFunc("POST /api/nodes/{id}/stop", auth.RequireUIAuth(handleNodeAction(hub, protocol.ActionStop, 20*time.Second)))
+	mux.HandleFunc("POST /api/nodes/{id}/restart", auth.RequireUIAuth(handleNodeAction(hub, protocol.ActionRestart, 30*time.Second)))
+	mux.HandleFunc("POST /api/nodes/{id}/update", auth.RequireUIAuth(handleNodeAction(hub, protocol.ActionUpdate, 5*time.Minute)))
+
+	mux.HandleFunc("GET /api/nodes/{id}/open-url", auth.RequireUIAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		openURL, err := hub.GetOpenURL(id, r.Host, r.URL.Query().Get("mode"))
+		if err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, ErrNodeNotFound) {
+				status = http.StatusNotFound
+			} else if errors.Is(err, ErrNodeOffline) || errors.Is(err, ErrNoHubToken) {
+				status = http.StatusConflict
+			}
+			writeJSON(w, status, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"url": openURL})
+	}))
+
+	mux.HandleFunc("GET /api/nodes/{id}/logs", auth.RequireUIAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		res, err := hub.SendCommand(ctx, id, protocol.CommandPayload{Action: protocol.ActionGetLogs})
+		if err == nil && res.OK {
+			writeJSON(w, http.StatusOK, map[string]any{"logs": res.Logs})
+			return
+		}
+		if errors.Is(err, ErrNodeOffline) {
+			if cached, ok := hub.GetCachedLogs(id); ok {
+				writeJSON(w, http.StatusOK, map[string]any{"logs": cached, "cached": true})
+				return
+			}
+		}
+		if errors.Is(err, ErrNodeNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+			return
+		}
+		errMsg := "failed to fetch logs"
+		if err != nil {
+			errMsg = err.Error()
+		} else if res.Error != "" {
+			errMsg = res.Error
+		}
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": errMsg})
+	}))
+
+	mux.HandleFunc("PATCH /api/nodes/{id}/config", auth.RequireUIAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		var patch protocol.NodeConfigPatch
+		if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		res, err := hub.SendCommand(ctx, id, protocol.CommandPayload{
+			Action: protocol.ActionUpdateConfig,
+			Config: &patch,
+		})
+		if err != nil {
+			hub.RecordAudit(AuditLogEntry{
+				Actor:  "ui:" + clientIP(r),
+				Action: "node.config",
+				NodeID: id,
+				OK:     false,
+				Detail: err.Error(),
+			})
+			writeCommandError(w, err)
+			return
+		}
+		nodeName := ""
+		if res.Node != nil {
+			nodeName = res.Node.Name
+		}
+		hub.RecordAudit(AuditLogEntry{
+			Actor:    "ui:" + clientIP(r),
+			Action:   "node.config",
+			NodeID:   id,
+			NodeName: nodeName,
+			OK:       res.OK,
+			Detail:   res.Error,
+		})
+		if !res.OK {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": res.Error})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "node": res.Node})
+	}))
+
+	mux.HandleFunc("GET /api/audit", auth.RequireUIAuth(func(w http.ResponseWriter, r *http.Request) {
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		nodeID := r.URL.Query().Get("nodeId")
+		logs, err := hub.ListAudit(limit, nodeID)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		if logs == nil {
+			logs = []AuditLogEntry{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"logs": logs})
+	}))
+
+	mux.HandleFunc("DELETE /api/nodes/{id}", auth.RequireUIAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if err := hub.RemoveOfflineNode(id); err != nil {
+			status := http.StatusConflict
+			if errors.Is(err, ErrNodeNotFound) {
+				status = http.StatusNotFound
+			}
+			writeJSON(w, status, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}))
+
+	mux.HandleFunc("/ws/agent", func(w http.ResponseWriter, r *http.Request) {
+		if !auth.ValidateAgentRequest(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid agent token"})
+			return
+		}
+		hub.ServeAgentWS(w, r, upgrader)
+	})
+
+	mux.HandleFunc("/ws/tunnel", func(w http.ResponseWriter, r *http.Request) {
+		if !auth.ValidateAgentRequest(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid agent token"})
+			return
+		}
+		nodeID := strings.TrimSpace(r.URL.Query().Get("nodeId"))
+		hub.ServeAgentTunnel(w, r, upgrader, nodeID)
+	})
+
+	mux.HandleFunc("/ws/ui", func(w http.ResponseWriter, r *http.Request) {
+		if !auth.IsUIAuthenticated(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "authentication required"})
+			return
+		}
+		hub.ServeUIWS(w, r, upgrader)
+	})
+
+	if uiFS != nil {
+		mux.Handle("/", spaHandler(uiFS))
+	}
+
+	return mux
+}
+
+func handleNodeAction(hub *Hub, action string, timeout time.Duration) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		ctx, cancel := context.WithTimeout(r.Context(), timeout)
+		defer cancel()
+
+		res, err := hub.SendCommand(ctx, id, protocol.CommandPayload{Action: action})
+		if err != nil {
+			hub.RecordAudit(AuditLogEntry{
+				Actor:  "ui:" + clientIP(r),
+				Action: "node." + action,
+				NodeID: id,
+				OK:     false,
+				Detail: err.Error(),
+			})
+			writeCommandError(w, err)
+			return
+		}
+		nodeName := ""
+		if res.Node != nil {
+			nodeName = res.Node.Name
+		}
+		hub.RecordAudit(AuditLogEntry{
+			Actor:    "ui:" + clientIP(r),
+			Action:   "node." + action,
+			NodeID:   id,
+			NodeName: nodeName,
+			OK:       res.OK,
+			Detail:   res.Error,
+		})
+		if !res.OK {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": res.Error, "node": res.Node})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "node": res.Node})
+	}
+}
+
+func clientIP(r *http.Request) string {
+	if fwd := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); fwd != "" {
+		if first, _, ok := strings.Cut(fwd, ","); ok {
+			return strings.TrimSpace(first)
+		}
+		return fwd
+	}
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && host != "" {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+func writeCommandError(w http.ResponseWriter, err error) {
+	status := http.StatusBadGateway
+	if errors.Is(err, ErrNodeNotFound) {
+		status = http.StatusNotFound
+	} else if errors.Is(err, ErrNodeOffline) {
+		status = http.StatusConflict
+	} else if errors.Is(err, context.DeadlineExceeded) {
+		status = http.StatusGatewayTimeout
+	}
+	writeJSON(w, status, map[string]any{"error": err.Error()})
+}
+
+func spaHandler(root fs.FS) http.Handler {
+	fileServer := http.FileServer(http.FS(root))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cleanPath := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+		if cleanPath == "" || cleanPath == "." {
+			cleanPath = "index.html"
+		}
+		if f, err := root.Open(cleanPath); err == nil {
+			info, statErr := f.Stat()
+			_ = f.Close()
+			if statErr == nil && !info.IsDir() {
+				fileServer.ServeHTTP(w, r)
+				return
+			}
+		}
+
+		// SPA fallback to index.html for client-side routes.
+		idx, err := root.Open("index.html")
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		defer idx.Close()
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.Copy(w, idx)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}

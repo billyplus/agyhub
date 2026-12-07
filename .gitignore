@@ -1,0 +1,9 @@
+bin/
+web/node_modules/
+web/dist/
+*.exe
+*.log
+*.db
+data/
+agyhub.local.yaml
+.tmp-smoke/

@@ -1,0 +1,28 @@
+# Example AgyHub configuration file (save as agyhub.yaml)
+server:
+  listen: ":18300"
+  agent_token: "change-me-secret-token"
+  # password: "optional-web-ui-password"
+  data_dir: "data"
+  with_agent: false
+  tunnel_enabled: true
+  tunnel_bind: "0.0.0.0"
+  # tunnel_host: "" # optional public host/IP advertised for tunnel URLs
+  tunnel_port_start: 19001
+  tunnel_port_end: 19999
+
+agent:
+  server_url: "ws://192.168.1.10:18300/ws/agent"
+  token: "change-me-secret-token"
+  name: "my-workstation"
+  # agy_path: "" # optional custom path to agy binary
+  # work_dir: "" # optional working directory for agy --hub
+  hub_port: 18318
+  proxy_bind: "0.0.0.0"
+  proxy_port: 18319
+  # proxy_host: "" # optional explicit LAN/Tailscale IP or hostname
+  # access_mode: "lan_proxy" # or "tunnel" (yamux reverse tunnel via server)
+  tunnel_enabled: true
+  auto_start: false
+  auto_restart: true
+  data_dir: "data"
