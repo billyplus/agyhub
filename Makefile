@@ -9,8 +9,8 @@ web:
 build: web
 	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o bin/agyhub ./cmd/agyhub
 
-build-desktop: web
-	go build -ldflags "$(LDFLAGS)" -o bin/AgyHub ./cmd/agyhub-desktop
+build-win: web
+	go build -ldflags "$(LDFLAGS)" -o bin/AgyHub.exe ./cmd/agyhub-desktop
 
 build-all: web
 	mkdir -p bin

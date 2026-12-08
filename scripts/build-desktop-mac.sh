@@ -16,8 +16,10 @@ BIN_DIR="$ROOT/bin"
 APP_DIR="$BIN_DIR/AgyHub.app"
 DMG_PATH="$BIN_DIR/AgyHub-${VERSION}-darwin-${GOARCH}.dmg"
 
-echo "==> Building Web UI..."
-(cd "$ROOT/web" && npm run build)
+if [[ "${SKIP_WEB_BUILD:-0}" != "1" ]]; then
+  echo "==> Building Web UI..."
+  (cd "$ROOT/web" && npm run build)
+fi
 
 mkdir -p "$BIN_DIR"
 rm -rf "$APP_DIR"
@@ -31,9 +33,11 @@ echo "==> Building AgyHub macOS binary (${GOARCH}, CGO_ENABLED=1)..."
     -o "$APP_DIR/Contents/MacOS/AgyHub" ./cmd/agyhub-desktop
 )
 
-# Export PNG icon and convert to .icns using macOS sips + iconutil when available.
+# Export PNG icon (fall back to host `go run` when cross-compiling amd64 on arm64 without Rosetta) and convert to .icns.
 ICON_PNG="$(mktemp /tmp/agyhub-icon-XXXXXX.png)"
-"$APP_DIR/Contents/MacOS/AgyHub" --export-icon "$ICON_PNG"
+if ! "$APP_DIR/Contents/MacOS/AgyHub" --export-icon "$ICON_PNG" 2>/dev/null; then
+  (cd "$ROOT" && go run ./cmd/agyhub-desktop --export-icon "$ICON_PNG")
+fi
 if command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
   ICONSET_DIR="$(mktemp -d /tmp/agyhub-iconset-XXXXXX.iconset)"
   sips -z 16 16     "$ICON_PNG" --out "$ICONSET_DIR/icon_16x16.png" >/dev/null
