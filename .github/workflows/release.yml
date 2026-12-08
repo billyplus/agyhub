@@ -1,10 +1,13 @@
-name: Build Multi-Platform Binaries
+name: Build and Release
 
 on:
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
     inputs:
       version:
-        description: "Build version (e.g. 0.1.0; leave empty for 0.1.0-<short-sha>)"
+        description: "Release version (e.g. 0.1.0 or v0.1.0; leave empty for 0.1.0-<short-sha>)"
         required: false
         default: ""
         type: string
@@ -22,9 +25,19 @@ on:
         required: false
         default: true
         type: boolean
+      publish_release:
+        description: "Publish GitHub Release after build completes"
+        required: false
+        default: true
+        type: boolean
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   prepare-web:
@@ -32,26 +45,43 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Resolve build version
+      - name: Resolve build version and tag
         id: meta
         shell: bash
         run: |
           raw="${{ inputs.version }}"
           raw="${raw#"${raw%%[![:space:]]*}"}"
           raw="${raw%"${raw##*[![:space:]]}"}"
-          if [[ -n "$raw" ]]; then
-            version="$raw"
-          elif [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            version="${GITHUB_REF_NAME#v}"
+
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            tag="${GITHUB_REF_NAME}"
+            version="${tag#v}"
+          elif [[ -n "$raw" ]]; then
+            version="${raw#v}"
+            tag="v${version}"
           else
             version="0.1.0-${GITHUB_SHA::7}"
+            tag="v${version}"
           fi
+
+          prerelease="${{ inputs.prerelease }}"
+          if [[ "$prerelease" != "true" && "$version" == *-* ]]; then
+            prerelease="true"
+          fi
+          if [[ -z "$prerelease" ]]; then
+            prerelease="false"
+          fi
+
           echo "version=${version}" >> "$GITHUB_OUTPUT"
-          echo "Resolved build version: ${version}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${prerelease}" >> "$GITHUB_OUTPUT"
+          echo "Resolved version=${version}, tag=${tag}, prerelease=${prerelease}"
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -77,7 +107,7 @@ jobs:
   build-cli:
     name: Build CLI (Windows / Linux / macOS)
     needs: prepare-web
-    if: ${{ inputs.target == 'all' || inputs.target == 'cli' }}
+    if: ${{ inputs.target == 'all' || inputs.target == 'cli' || github.event_name == 'push' }}
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.prepare-web.outputs.version }}
@@ -98,7 +128,7 @@ jobs:
           cache: true
 
       - name: Run Go tests
-        if: ${{ inputs.run_tests }}
+        if: ${{ github.event_name == 'push' || inputs.run_tests }}
         run: go test -tags purego ./...
 
       - name: Cross-compile CLI binaries
@@ -140,30 +170,18 @@ jobs:
             rm -rf "${stage}"
           done
 
-          (cd dist && sha256sum * > SHA256SUMS.txt)
-
-          {
-            echo "### CLI Build Artifacts (\`${VERSION}\`)"
-            echo ""
-            echo "| File | SHA256 |"
-            echo "| --- | --- |"
-            while read -r sum file; do
-              echo "| \`${file}\` | \`${sum}\` |"
-            done < dist/SHA256SUMS.txt
-          } >> "$GITHUB_STEP_SUMMARY"
-
       - name: Upload CLI artifacts
         uses: actions/upload-artifact@v7
         with:
           name: agyhub-cli-${{ needs.prepare-web.outputs.version }}
           path: dist/
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 7
 
   build-desktop-windows:
     name: Build Desktop (Windows)
     needs: prepare-web
-    if: ${{ inputs.target == 'all' || inputs.target == 'desktop' }}
+    if: ${{ inputs.target == 'all' || inputs.target == 'desktop' || github.event_name == 'push' }}
     runs-on: windows-latest
     env:
       VERSION: ${{ needs.prepare-web.outputs.version }}
@@ -184,7 +202,7 @@ jobs:
           cache: true
 
       - name: Run Go tests
-        if: ${{ inputs.run_tests }}
+        if: ${{ github.event_name == 'push' || inputs.run_tests }}
         shell: pwsh
         run: go test ./...
 
@@ -217,33 +235,18 @@ jobs:
             Remove-Item -Recurse -Force $stage
           }
 
-          $checksumLines = @()
-          $summaryLines = @(
-            "### Windows Desktop Artifacts (``$version``)",
-            "",
-            "| File | SHA256 |",
-            "| --- | --- |"
-          )
-          Get-ChildItem -Path dist -File | Sort-Object Name | ForEach-Object {
-            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            $checksumLines += "$hash  $($_.Name)"
-            $summaryLines += "| ``$($_.Name)`` | ``$hash`` |"
-          }
-          $checksumLines | Set-Content -Path dist/SHA256SUMS.txt -Encoding ascii
-          $summaryLines | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
-
       - name: Upload Windows Desktop artifacts
         uses: actions/upload-artifact@v7
         with:
           name: agyhub-desktop-windows-${{ needs.prepare-web.outputs.version }}
           path: dist/
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 7
 
   build-desktop-linux:
     name: Build Desktop (Linux)
     needs: prepare-web
-    if: ${{ inputs.target == 'all' || inputs.target == 'desktop' }}
+    if: ${{ inputs.target == 'all' || inputs.target == 'desktop' || github.event_name == 'push' }}
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.prepare-web.outputs.version }}
@@ -272,7 +275,7 @@ jobs:
             libwebkitgtk-6.0-dev
 
       - name: Run Go tests
-        if: ${{ inputs.run_tests }}
+        if: ${{ github.event_name == 'push' || inputs.run_tests }}
         run: go test ./...
 
       - name: Build Linux Desktop binaries
@@ -300,30 +303,18 @@ jobs:
           tar -C "${stage_arm64}" -czf "dist/AgyHub-desktop-${VERSION}-linux-arm64.tar.gz" agyhub-desktop
           rm -rf "${stage_arm64}"
 
-          (cd dist && sha256sum * > SHA256SUMS.txt)
-
-          {
-            echo "### Linux Desktop Artifacts (\`${VERSION}\`)"
-            echo ""
-            echo "| File | SHA256 |"
-            echo "| --- | --- |"
-            while read -r sum file; do
-              echo "| \`${file}\` | \`${sum}\` |"
-            done < dist/SHA256SUMS.txt
-          } >> "$GITHUB_STEP_SUMMARY"
-
       - name: Upload Linux Desktop artifacts
         uses: actions/upload-artifact@v7
         with:
           name: agyhub-desktop-linux-${{ needs.prepare-web.outputs.version }}
           path: dist/
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 7
 
   build-desktop-macos:
     name: Build Desktop (macOS)
     needs: prepare-web
-    if: ${{ inputs.target == 'all' || inputs.target == 'desktop' }}
+    if: ${{ inputs.target == 'all' || inputs.target == 'desktop' || github.event_name == 'push' }}
     runs-on: macos-latest
     env:
       VERSION: ${{ needs.prepare-web.outputs.version }}
@@ -344,7 +335,7 @@ jobs:
           cache: true
 
       - name: Run Go tests
-        if: ${{ inputs.run_tests }}
+        if: ${{ github.event_name == 'push' || inputs.run_tests }}
         run: go test ./...
 
       - name: Build macOS Desktop DMG installers
@@ -360,22 +351,87 @@ jobs:
             cp "bin/AgyHub-${VERSION}-darwin-${arch}.dmg" dist/
           done
 
-          (cd dist && shasum -a 256 * > SHA256SUMS.txt)
-
-          {
-            echo "### macOS Desktop Artifacts (\`${VERSION}\`)"
-            echo ""
-            echo "| File | SHA256 |"
-            echo "| --- | --- |"
-            while read -r sum file; do
-              echo "| \`${file}\` | \`${sum}\` |"
-            done < dist/SHA256SUMS.txt
-          } >> "$GITHUB_STEP_SUMMARY"
-
       - name: Upload macOS Desktop artifacts
         uses: actions/upload-artifact@v7
         with:
           name: agyhub-desktop-macos-${{ needs.prepare-web.outputs.version }}
           path: dist/
           if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Package and Publish Release
+    needs:
+      - prepare-web
+      - build-cli
+      - build-desktop-windows
+      - build-desktop-linux
+      - build-desktop-macos
+    if: |
+      always() &&
+      needs.prepare-web.result == 'success' &&
+      (needs.build-cli.result == 'success' || needs.build-cli.result == 'skipped') &&
+      (needs.build-desktop-windows.result == 'success' || needs.build-desktop-windows.result == 'skipped') &&
+      (needs.build-desktop-linux.result == 'success' || needs.build-desktop-linux.result == 'skipped') &&
+      (needs.build-desktop-macos.result == 'success' || needs.build-desktop-macos.result == 'skipped') &&
+      (needs.build-cli.result == 'success' || needs.build-desktop-windows.result == 'success' || needs.build-desktop-linux.result == 'success' || needs.build-desktop-macos.result == 'success')
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.prepare-web.outputs.version }}
+      TAG: ${{ needs.prepare-web.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release
+          pattern: agyhub-*
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt and summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release
+          sha256sum * > SHA256SUMS.txt
+
+          {
+            echo "### Release Assets (\`${TAG}\`)"
+            echo ""
+            echo "| File | SHA256 |"
+            echo "| --- | --- |"
+            while read -r sum file; do
+              echo "| \`${file}\` | \`${sum}\` |"
+            done < SHA256SUMS.txt
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload combined release artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: agyhub-release-${{ needs.prepare-web.outputs.version }}
+          path: release/
+          if-no-files-found: error
           retention-days: 30
+
+      - name: Create or update tag (manual trigger)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -f "${TAG}" "${GITHUB_SHA}"
+          git push origin "refs/tags/${TAG}" --force
+
+      - name: Publish GitHub Release
+        if: ${{ github.event_name == 'push' || inputs.publish_release }}
+        uses: softprops/action-gh-release@v3
+        with:
+          files: release/*
+          tag_name: ${{ needs.prepare-web.outputs.tag }}
+          name: ${{ needs.prepare-web.outputs.tag }}
+          generate_release_notes: true
+          prerelease: ${{ needs.prepare-web.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.prepare-web.outputs.prerelease != 'true' }}
