@@ -1,0 +1,13 @@
+.git
+.github
+bin
+data
+docs
+*.db
+*.log
+*.exe
+agyhub.yaml
+agyhub.local.yaml
+.tmp-smoke
+web/node_modules
+web/dist

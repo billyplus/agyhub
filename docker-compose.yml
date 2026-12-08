@@ -1,0 +1,32 @@
+services:
+  agyhub:
+    build:
+      context: .
+      args:
+        VERSION: "0.1.0"
+    container_name: agyhub
+    restart: unless-stopped
+    ports:
+      - "18300:18300"
+      # Per-node reverse tunnel gateway ports (keep range compact for Docker port mapping).
+      - "19001-19020:19001-19020"
+    environment:
+      AGYHUB_SERVER_LISTEN: ":18300"
+      AGYHUB_DATA_DIR: "/data"
+      # Recommended: set persistent strong secrets in your shell or .env file.
+      # When left empty, AgyHub generates random credentials on startup (check `docker compose logs agyhub`).
+      AGYHUB_AGENT_TOKEN: "${AGYHUB_AGENT_TOKEN:-}"
+      AGYHUB_SERVER_PASSWORD: "${AGYHUB_SERVER_PASSWORD:-}"
+      AGYHUB_TUNNEL_ENABLED: "true"
+      AGYHUB_TUNNEL_PORT_START: "19001"
+      AGYHUB_TUNNEL_PORT_END: "19020"
+      # Optional: set when running behind HTTPS reverse proxy or Tailscale Serve
+      # AGYHUB_TUNNEL_HOST: "agyhub.example.com"
+      # AGYHUB_TUNNEL_SCHEME: "https"
+    volumes:
+      - agyhub_data:/data
+      # Optional: mount a custom YAML config and override command: ["server", "--config", "/data/agyhub.yaml"]
+      # - ./agyhub.yaml:/data/agyhub.yaml:ro
+
+volumes:
+  agyhub_data:
