@@ -12,10 +12,18 @@ import (
 )
 
 func main() {
+	attachParentConsole()
+
 	dataDir := flag.String("data-dir", "", "Directory for persistent desktop config and local SQLite data")
 	showVersion := flag.Bool("version", false, "Print version information")
 	exportIcon := flag.String("export-icon", "", "Write embedded PNG app icon to path and exit")
+	showConsole := flag.Bool("console", false, "Show console window for debug logs on Windows")
 	flag.Parse()
+
+	if *showConsole {
+		ensureConsole()
+		log.Printf("[desktop] console debug logging enabled (version=%s)", config.Version)
+	}
 
 	if *showVersion {
 		fmt.Printf("agyhub-desktop %s\n", config.Version)

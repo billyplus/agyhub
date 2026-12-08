@@ -10,7 +10,8 @@ build: web
 	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o bin/agyhub ./cmd/agyhub
 
 build-win: web
-	go build -ldflags "$(LDFLAGS)" -o bin/AgyHub.exe ./cmd/agyhub-desktop
+	mkdir -p bin
+	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags "$(LDFLAGS) -H windowsgui" -o bin/AgyHub.exe ./cmd/agyhub-desktop
 
 build-all: web
 	mkdir -p bin
