@@ -41,6 +41,11 @@
 | **单节点网络与隧道配置** | **操作审计日志（SQLite）** |
 | ![节点配置](./docs/assets/node-settings.png) | ![操作审计日志](./docs/assets/audit.png) |
 
+<div align="center">
+  <p><strong>在 AgyHub Desktop 中一键打开远程节点（<code>agy --hub</code>）</strong></p>
+  <img src="./docs/assets/node-hub-desktop.jpg" alt="在 AgyHub Desktop 原生窗口中打开远程节点" width="680" />
+</div>
+
 ## 架构概览
 
 ```mermaid

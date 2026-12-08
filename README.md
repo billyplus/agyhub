@@ -41,6 +41,11 @@ Running `agy --hub` across a workstation, a home server/NAS, and a laptop quickl
 | **Per-Node Tunnel & Proxy Settings** | **SQLite Audit Log** |
 | ![Node Settings](./docs/assets/node-settings.png) | ![Audit Log](./docs/assets/audit.png) |
 
+<div align="center">
+  <p><strong>Opening a Remote Node (<code>agy --hub</code>) inside AgyHub Desktop</strong></p>
+  <img src="./docs/assets/node-hub-desktop.jpg" alt="Remote agy --hub opened in AgyHub Desktop window" width="680" />
+</div>
+
 ## Architecture
 
 ```mermaid
