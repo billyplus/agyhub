@@ -8,7 +8,7 @@
 > **默认安全加固与公网部署指南**
 >
 > AgyHub 采用 **Secure-by-Default（默认强安全）** 配置，防止直接复制默认配置造成安全暴露：
-> - **默认仅绑定回环地址（`127.0.0.1`）**：`server.listen`（`127.0.0.1:18300`）、`server.tunnel_bind`（`127.0.0.1`）与 `agent.proxy_bind`（`127.0.0.1`）默认均仅监听本机回环。
+> - **默认仅绑定回环地址（`127.0.0.1`）**：`server.listen`（`127.0.0.1:18300`）与 `agent.proxy_bind`（`127.0.0.1`）默认仅监听本机回环；`server.tunnel_bind` 默认自动跟随 `server.listen`（`listen` 为回环地址时绑定 `127.0.0.1`，显式配置非回环 `listen` 如 `--listen :18300` 时自动绑定 `0.0.0.0` 或对应网卡 IP，也可通过 `--tunnel-bind 127.0.0.1` 强制锁定回环）。
 > - **默认启用出站反向隧道（`access_mode: tunnel`）**：被控节点默认无需开放任何入站端口。
 > - **默认强制控制台密码与随机 Token**：未配置 `--password` 或 `--agent-token` 时会在启动时自动生成强随机密钥（并拒绝 `change-me-*` 等常见弱占位符）；登录接口内置单 IP 失败限速保护。
 > - **反代强制一次性 Ticket 预校验**：无论是 `tunnel` 还是 `lan_proxy`，所有反代请求必须先经过一次性的 `/_agyhub/auth?ticket=...` 校验换取短期 `HttpOnly` Session Cookie 后才会转发 HTTP/WebSocket 流量；不支持未校验的脚本直连或浏览器直开反代端口。

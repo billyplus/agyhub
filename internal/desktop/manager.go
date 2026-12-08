@@ -268,7 +268,7 @@ func (m *Manager) ApplyConfig(next Config) (DesktopState, error) {
 	}
 	normalizeConfig(&next, def)
 
-	if next.Mode == ModeLocal && isNonLoopbackListenAddr(next.LocalListen) && strings.TrimSpace(next.LocalPassword) == "" {
+	if next.Mode == ModeLocal && config.IsNonLoopbackListen(next.LocalListen) && strings.TrimSpace(next.LocalPassword) == "" {
 		m.mu.Unlock()
 		return DesktopState{}, errors.New("本地 Server 监听非回环地址时必须设置访问密码 (localPassword)")
 	}
@@ -382,7 +382,7 @@ func (m *Manager) startLocalLocked(ctx context.Context) {
 
 	hub, err := server.NewHub(store, server.TunnelConfig{
 		Enabled:   true,
-		Bind:      "127.0.0.1",
+		Bind:      config.ResolveTunnelBind(m.cfg.LocalListen),
 		PortStart: 19001,
 		PortEnd:   19999,
 	})
@@ -793,19 +793,4 @@ func localhostBridgeGuard(bridgeHost string, next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
-}
-
-func isNonLoopbackListenAddr(addr string) bool {
-	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
-	if err != nil {
-		return true
-	}
-	if host == "" || host == "0.0.0.0" || host == "::" {
-		return true
-	}
-	if strings.EqualFold(host, "localhost") {
-		return false
-	}
-	ip := net.ParseIP(host)
-	return ip == nil || !ip.IsLoopback()
 }

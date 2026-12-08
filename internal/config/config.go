@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -31,6 +32,7 @@ type ServerConfig struct {
 	WithAgent           bool   `yaml:"with_agent"`
 	TunnelEnabled       bool   `yaml:"tunnel_enabled"`
 	TunnelBind          string `yaml:"tunnel_bind"`
+	tunnelBindExplicit  bool
 	TunnelHost          string `yaml:"tunnel_host"`
 	TunnelScheme        string `yaml:"tunnel_scheme"`
 	TunnelPortStart     int    `yaml:"tunnel_port_start"`
@@ -87,6 +89,9 @@ func Default() Config {
 // Load reads an optional YAML configuration file and applies AGYHUB_* environment overrides.
 func Load(path string) (Config, error) {
 	cfg := Default()
+	// Clear default TunnelBind before unmarshaling/env so we can distinguish an
+	// explicit user setting from automatic resolution based on Server.Listen.
+	cfg.Server.TunnelBind = ""
 
 	if path != "" {
 		b, err := os.ReadFile(path)
@@ -102,6 +107,8 @@ func Load(path string) (Config, error) {
 	}
 
 	applyEnv(&cfg)
+	cfg.Server.TunnelBind = strings.TrimSpace(cfg.Server.TunnelBind)
+	cfg.Server.tunnelBindExplicit = cfg.Server.TunnelBind != ""
 	normalize(&cfg)
 	return cfg, nil
 }
@@ -203,8 +210,8 @@ func normalize(cfg *Config) {
 	if cfg.Server.DataDir == "" {
 		cfg.Server.DataDir = "data"
 	}
-	if cfg.Server.TunnelBind == "" {
-		cfg.Server.TunnelBind = "127.0.0.1"
+	if !cfg.Server.tunnelBindExplicit {
+		cfg.Server.TunnelBind = ResolveTunnelBind(cfg.Server.Listen)
 	}
 	cfg.Server.TunnelScheme = strings.ToLower(strings.TrimSpace(cfg.Server.TunnelScheme))
 	if cfg.Server.TunnelPortStart <= 0 {
@@ -240,6 +247,73 @@ func normalize(cfg *Config) {
 			cfg.Agent.Name = "agyhub-node"
 		}
 	}
+}
+
+// SetListen updates ServerConfig.Listen and re-derives TunnelBind from the
+// new listen address unless TunnelBind was explicitly configured.
+func (s *ServerConfig) SetListen(listen string) {
+	if trimmed := strings.TrimSpace(listen); trimmed != "" {
+		s.Listen = trimmed
+	}
+	if !s.tunnelBindExplicit {
+		s.TunnelBind = ResolveTunnelBind(s.Listen)
+	}
+}
+
+// SetTunnelBind explicitly sets ServerConfig.TunnelBind and prevents it from
+// being overridden by subsequent Listen changes.
+func (s *ServerConfig) SetTunnelBind(bind string) {
+	if trimmed := strings.TrimSpace(bind); trimmed != "" {
+		s.TunnelBind = trimmed
+		s.tunnelBindExplicit = true
+	}
+}
+
+// ResolveTunnelBind derives the default tunnel gateway bind address from the
+// server's HTTP listen address: loopback listens bind "127.0.0.1", wildcard
+// listens bind "0.0.0.0" (or "::" for IPv6 wildcard), and specific non-loopback
+// IPs bind to that same IP.
+func ResolveTunnelBind(listen string) string {
+	trimmed := strings.TrimSpace(listen)
+	if trimmed == "" {
+		return "127.0.0.1"
+	}
+	host, _, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		host = strings.Trim(trimmed, "[]")
+	}
+	if host == "" || host == "0.0.0.0" {
+		return "0.0.0.0"
+	}
+	if host == "::" {
+		return "::"
+	}
+	if strings.EqualFold(host, "localhost") {
+		return "127.0.0.1"
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() {
+			return "127.0.0.1"
+		}
+		return ip.String()
+	}
+	return "0.0.0.0"
+}
+
+// IsNonLoopbackListen reports whether addr binds to a non-loopback interface.
+func IsNonLoopbackListen(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return true
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		return true
+	}
+	if strings.EqualFold(host, "localhost") {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip == nil || !ip.IsLoopback()
 }
 
 // IsPlaceholderSecret reports whether s is a well-known insecure example/placeholder

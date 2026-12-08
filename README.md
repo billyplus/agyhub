@@ -8,7 +8,7 @@ English | [简体中文](./README_CN.md)
 > **Secure-by-Default & Public Internet Deployment Guide**
 >
 > AgyHub ships with **secure-by-default** settings so copying or running the default configuration never exposes unauthenticated plaintext services:
-> - **Loopback-only bindings by default**: `server.listen` (`127.0.0.1:18300`), `server.tunnel_bind` (`127.0.0.1`), and `agent.proxy_bind` (`127.0.0.1`) all bind to loopback by default.
+> - **Loopback-only bindings by default**: `server.listen` (`127.0.0.1:18300`) and `agent.proxy_bind` (`127.0.0.1`) bind to loopback by default. `server.tunnel_bind` defaults to auto (`127.0.0.1` when `server.listen` is loopback, or follows a non-loopback `server.listen` such as `0.0.0.0` for `--listen :18300` unless explicitly pinned via `--tunnel-bind`).
 > - **Outbound reverse tunnel by default (`access_mode: tunnel`)**: Managed nodes require zero inbound ports by default.
 > - **Always-on authentication**: Omitting `--password` or `--agent-token` auto-generates strong random credentials at startup (known placeholder strings are rejected), and `/api/auth/login` enforces per-IP failure rate limiting.
 > - **Mandatory one-time ticket verification on reverse proxy**: Both `tunnel` and `lan_proxy` require exchanging a single-use ticket (`/_agyhub/auth?ticket=...`) for a short-lived `HttpOnly` session cookie before forwarding any HTTP/WebSocket traffic. Direct unauthenticated proxy/script access is disabled.

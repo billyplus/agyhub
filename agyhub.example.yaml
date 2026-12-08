@@ -1,9 +1,12 @@
 # AgyHub configuration example (save as agyhub.yaml, chmod 600)
 #
 # SECURE-BY-DEFAULT CONFIGURATION:
-# - Control plane (server.listen), tunnel gateway (server.tunnel_bind), and agent proxy
-#   (agent.proxy_bind) bind to 127.0.0.1 by default so plaintext ports are never
-#   accidentally exposed on public network interfaces.
+# - Control plane (server.listen) and agent proxy (agent.proxy_bind) bind to 127.0.0.1
+#   by default so plaintext ports are never accidentally exposed on public interfaces.
+# - server.tunnel_bind defaults to auto (""): it binds to 127.0.0.1 when server.listen
+#   is loopback, and follows non-loopback server.listen (e.g. 0.0.0.0 for ":18300")
+#   so LAN/remote setups work out of the box. Set tunnel_bind: "127.0.0.1" explicitly
+#   if you want to force loopback behind a local reverse proxy.
 # - Leave agent_token / password empty to auto-generate strong random secrets on startup,
 #   or replace them with your own high-entropy secrets (placeholder values are rejected).
 # - Proxy access enforces a single-use ticket exchange (/_agyhub/auth?ticket=...) before
@@ -19,7 +22,7 @@ server:
   data_dir: "data"
   with_agent: false
   tunnel_enabled: true
-  tunnel_bind: "127.0.0.1" # Place behind a TLS reverse proxy or Tailscale/VPN if accessed remotely
+  tunnel_bind: "" # Auto: follows server.listen (127.0.0.1 for loopback, 0.0.0.0 for :18300); set "127.0.0.1" to force loopback behind a TLS proxy
   # tunnel_host: "" # Optional public/Tailscale hostname advertised for tunnel URLs
   # tunnel_scheme: "" # "https" or "http"; when empty, automatically uses "https" if UI request is HTTPS
   tunnel_port_start: 19001
