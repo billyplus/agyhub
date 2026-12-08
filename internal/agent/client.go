@@ -31,10 +31,11 @@ type Client struct {
 	supervisor *supervisor.Supervisor
 	proxy      *proxy.LANProxy
 
-	mu         sync.RWMutex
-	name       string
-	proxyHost  string
-	accessMode protocol.AccessMode
+	mu           sync.RWMutex
+	name         string
+	proxyHost    string
+	accessMode   protocol.AccessMode
+	onConnChange func(connected bool, err error)
 
 	writeMu sync.Mutex
 	conn    *websocket.Conn
@@ -111,6 +112,23 @@ func (c *Client) NodeID() string {
 	return c.nodeID
 }
 
+// SetOnConnectionChange registers an optional callback invoked when the agent
+// connects (after registering with the server) or disconnects with an error.
+func (c *Client) SetOnConnectionChange(fn func(connected bool, err error)) {
+	c.mu.Lock()
+	c.onConnChange = fn
+	c.mu.Unlock()
+}
+
+func (c *Client) notifyConnectionChange(connected bool, err error) {
+	c.mu.RLock()
+	fn := c.onConnChange
+	c.mu.RUnlock()
+	if fn != nil {
+		fn(connected, err)
+	}
+}
+
 // Run starts the LAN proxy, optionally auto-starts agy --hub, and maintains the
 // WebSocket connection to the AgyHub Server until ctx is cancelled.
 func (c *Client) Run(ctx context.Context) error {
@@ -145,7 +163,11 @@ func (c *Client) Run(ctx context.Context) error {
 		connectedAt := time.Now()
 		err := c.connectAndServe(ctx)
 		if ctx.Err() != nil {
+			c.notifyConnectionChange(false, nil)
 			return nil
+		}
+		if err != nil {
+			c.notifyConnectionChange(false, err)
 		}
 		if time.Since(connectedAt) >= 10*time.Second {
 			backoff = 1 * time.Second
@@ -196,6 +218,7 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 	if err := c.sendMessage(regMsg); err != nil {
 		return err
 	}
+	c.notifyConnectionChange(true, nil)
 	log.Printf("[agent] registered with server %s as node %s (%s)", c.cfg.ServerURL, c.name, c.nodeID)
 
 	connCtx, cancelConn := context.WithCancel(ctx)
