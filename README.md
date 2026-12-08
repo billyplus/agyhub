@@ -12,6 +12,11 @@ English | [简体中文](./README_CN.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](./LICENSE)
 ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey?style=flat-square)
 
+<br />
+<br />
+
+<img src="./docs/assets/demo.gif" alt="AgyHub Web Console Demo" width="900" />
+
 </div>
 
 ---
@@ -27,6 +32,14 @@ Running `agy --hub` across a workstation, a home server/NAS, and a laptop quickl
 - **Direct LAN / Tailscale mode too**: Switch per node to `lan_proxy` for low-latency direct WebSocket reverse proxying inside trusted LANs or Tailscale networks.
 - **Single binary, zero CGO**: React Web UI embedded via `//go:embed` and pure-Go SQLite (`modernc.org/sqlite`) — deployable anywhere with zero runtime dependencies.
 - **Native Desktop App**: Built with Wails v3 for Windows, macOS, and Linux with system tray, multi-window management, and seamless switching between a local embedded server and a remote server.
+
+## Screenshots
+
+| Multi-Host Dashboard | Live Logs (Auto-Masked Tokens) |
+| --- | --- |
+| ![Dashboard](./docs/assets/dashboard.png) | ![Live Logs](./docs/assets/logs.png) |
+| **Per-Node Tunnel & Proxy Settings** | **SQLite Audit Log** |
+| ![Node Settings](./docs/assets/node-settings.png) | ![Audit Log](./docs/assets/audit.png) |
 
 ## Architecture
 

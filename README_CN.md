@@ -12,6 +12,11 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](./LICENSE)
 ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey?style=flat-square)
 
+<br />
+<br />
+
+<img src="./docs/assets/demo.gif" alt="AgyHub Web 控制台演示" width="900" />
+
 </div>
 
 ---
@@ -27,6 +32,14 @@
 - **支持局域网 / Tailscale 直连**：可按节点切换为 `lan_proxy` 模式，在可信局域网或 Tailscale 组网下走低延迟本地反代直连。
 - **单文件零 CGO 依赖**：通过 `//go:embed` 内嵌 React 前端，采用纯 Go SQLite（`modernc.org/sqlite`）持久化，交叉编译与部署零外部依赖。
 - **原生桌面客户端**：基于 Wails v3 构建，支持 Windows / macOS / Linux 系统托盘、多窗口管理，并可在「本地内置 Server」与「远程 Server」间自由切换。
+
+## 界面预览
+
+| 多机节点总览（Windows / Linux / macOS） | 实时日志流（Token 自动脱敏） |
+| --- | --- |
+| ![控制台总览](./docs/assets/dashboard.png) | ![实时日志](./docs/assets/logs.png) |
+| **单节点网络与隧道配置** | **操作审计日志（SQLite）** |
+| ![节点配置](./docs/assets/node-settings.png) | ![操作审计日志](./docs/assets/audit.png) |
 
 ## 架构概览
 
