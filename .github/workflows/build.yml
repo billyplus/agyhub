@@ -1,0 +1,381 @@
+name: Build Multi-Platform Binaries
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Build version (e.g. 0.1.0; leave empty for 0.1.0-<short-sha>)"
+        required: false
+        default: ""
+        type: string
+      target:
+        description: "Build targets"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - cli
+          - desktop
+      run_tests:
+        description: "Run Go unit tests before building"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  prepare-web:
+    name: Build Web UI
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve build version
+        id: meta
+        shell: bash
+        run: |
+          raw="${{ inputs.version }}"
+          raw="${raw#"${raw%%[![:space:]]*}"}"
+          raw="${raw%"${raw##*[![:space:]]}"}"
+          if [[ -n "$raw" ]]; then
+            version="$raw"
+          elif [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="0.1.0-${GITHUB_SHA::7}"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "Resolved build version: ${version}"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "web/package-lock.json"
+
+      - name: Install dependencies and build Web UI
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Upload built Web UI assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  build-cli:
+    name: Build CLI (Windows / Linux / macOS)
+    needs: prepare-web
+    if: ${{ inputs.target == 'all' || inputs.target == 'cli' }}
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.prepare-web.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built Web UI assets
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run Go tests
+        if: ${{ inputs.run_tests }}
+        run: go test -tags purego ./...
+
+      - name: Cross-compile CLI binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          LDFLAGS="-s -w -X agyhub/internal/config.Version=${VERSION}"
+          mkdir -p dist
+
+          targets=(
+            "windows amd64 .exe"
+            "windows arm64 .exe"
+            "linux amd64 "
+            "linux arm64 "
+            "darwin amd64 "
+            "darwin arm64 "
+          )
+
+          for entry in "${targets[@]}"; do
+            read -r goos goarch ext <<< "$entry"
+            stage="$(mktemp -d)"
+            out_bin="${stage}/agyhub${ext}"
+
+            echo "==> Building CLI ${goos}/${goarch}..."
+            CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" \
+              go build -ldflags "${LDFLAGS}" -o "${out_bin}" ./cmd/agyhub
+
+            if [[ "${goos}" == "linux" && "${goarch}" == "amd64" ]]; then
+              "${out_bin}" --version
+            else
+              go version -m "${out_bin}" | head -n 3
+            fi
+
+            if [[ "${goos}" == "windows" ]]; then
+              zip -j "dist/agyhub-${VERSION}-${goos}-${goarch}.zip" "${out_bin}"
+            else
+              tar -C "${stage}" -czf "dist/agyhub-${VERSION}-${goos}-${goarch}.tar.gz" "agyhub${ext}"
+            fi
+            rm -rf "${stage}"
+          done
+
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+
+          {
+            echo "### CLI Build Artifacts (\`${VERSION}\`)"
+            echo ""
+            echo "| File | SHA256 |"
+            echo "| --- | --- |"
+            while read -r sum file; do
+              echo "| \`${file}\` | \`${sum}\` |"
+            done < dist/SHA256SUMS.txt
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload CLI artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: agyhub-cli-${{ needs.prepare-web.outputs.version }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  build-desktop-windows:
+    name: Build Desktop (Windows)
+    needs: prepare-web
+    if: ${{ inputs.target == 'all' || inputs.target == 'desktop' }}
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.prepare-web.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built Web UI assets
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run Go tests
+        if: ${{ inputs.run_tests }}
+        shell: pwsh
+        run: go test ./...
+
+      - name: Build Windows Desktop binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:VERSION
+          $ldflags = "-s -w -H windowsgui -X agyhub/internal/config.Version=$version"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          foreach ($arch in @("amd64", "arm64")) {
+            $stage = Join-Path $env:RUNNER_TEMP "agyhub-win-$arch"
+            New-Item -ItemType Directory -Force -Path $stage | Out-Null
+            $outExe = Join-Path $stage "AgyHub.exe"
+
+            Write-Host "==> Building Windows Desktop ($arch)..."
+            $env:CGO_ENABLED = "0"
+            $env:GOOS = "windows"
+            $env:GOARCH = $arch
+            go build -ldflags $ldflags -o $outExe ./cmd/agyhub-desktop
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Remove-Item Env:\CGO_ENABLED, Env:\GOOS, Env:\GOARCH -ErrorAction SilentlyContinue
+
+            go version -m $outExe | Select-Object -First 3
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            $zipPath = "dist/AgyHub-desktop-$version-windows-$arch.zip"
+            Compress-Archive -Path $outExe -DestinationPath $zipPath -Force
+            Remove-Item -Recurse -Force $stage
+          }
+
+          $checksumLines = @()
+          $summaryLines = @(
+            "### Windows Desktop Artifacts (``$version``)",
+            "",
+            "| File | SHA256 |",
+            "| --- | --- |"
+          )
+          Get-ChildItem -Path dist -File | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $checksumLines += "$hash  $($_.Name)"
+            $summaryLines += "| ``$($_.Name)`` | ``$hash`` |"
+          }
+          $checksumLines | Set-Content -Path dist/SHA256SUMS.txt -Encoding ascii
+          $summaryLines | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+
+      - name: Upload Windows Desktop artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: agyhub-desktop-windows-${{ needs.prepare-web.outputs.version }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  build-desktop-linux:
+    name: Build Desktop (Linux)
+    needs: prepare-web
+    if: ${{ inputs.target == 'all' || inputs.target == 'desktop' }}
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.prepare-web.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built Web UI assets
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install GTK4 and WebKitGTK 6.0 dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libgtk-4-dev \
+            libwebkitgtk-6.0-dev
+
+      - name: Run Go tests
+        if: ${{ inputs.run_tests }}
+        run: go test ./...
+
+      - name: Build Linux Desktop binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          LDFLAGS="-s -w -X agyhub/internal/config.Version=${VERSION}"
+          mkdir -p dist
+
+          # Native CGO build for linux/amd64
+          stage_amd64="$(mktemp -d)"
+          echo "==> Building Linux Desktop (amd64, CGO_ENABLED=1)..."
+          CGO_ENABLED=1 GOOS=linux GOARCH=amd64 \
+            go build -ldflags "${LDFLAGS}" -o "${stage_amd64}/agyhub-desktop" ./cmd/agyhub-desktop
+          "${stage_amd64}/agyhub-desktop" --version
+          tar -C "${stage_amd64}" -czf "dist/AgyHub-desktop-${VERSION}-linux-amd64.tar.gz" agyhub-desktop
+          rm -rf "${stage_amd64}"
+
+          # PureGo build for linux/arm64 (cross-compiled without ARM64 C sysroot)
+          stage_arm64="$(mktemp -d)"
+          echo "==> Building Linux Desktop (arm64, purego)..."
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
+            go build -tags purego -ldflags "${LDFLAGS}" -o "${stage_arm64}/agyhub-desktop" ./cmd/agyhub-desktop
+          go version -m "${stage_arm64}/agyhub-desktop" | head -n 3
+          tar -C "${stage_arm64}" -czf "dist/AgyHub-desktop-${VERSION}-linux-arm64.tar.gz" agyhub-desktop
+          rm -rf "${stage_arm64}"
+
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+
+          {
+            echo "### Linux Desktop Artifacts (\`${VERSION}\`)"
+            echo ""
+            echo "| File | SHA256 |"
+            echo "| --- | --- |"
+            while read -r sum file; do
+              echo "| \`${file}\` | \`${sum}\` |"
+            done < dist/SHA256SUMS.txt
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Linux Desktop artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: agyhub-desktop-linux-${{ needs.prepare-web.outputs.version }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  build-desktop-macos:
+    name: Build Desktop (macOS)
+    needs: prepare-web
+    if: ${{ inputs.target == 'all' || inputs.target == 'desktop' }}
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ needs.prepare-web.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built Web UI assets
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run Go tests
+        if: ${{ inputs.run_tests }}
+        run: go test ./...
+
+      - name: Build macOS Desktop DMG installers
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          for arch in arm64 amd64; do
+            echo "==> Building macOS Desktop (${arch})..."
+            ARCH="${arch}" SKIP_WEB_BUILD=1 bash scripts/build-desktop-mac.sh "${VERSION}"
+            go version -m "bin/AgyHub.app/Contents/MacOS/AgyHub" | head -n 3
+            cp "bin/AgyHub-${VERSION}-darwin-${arch}.dmg" dist/
+          done
+
+          (cd dist && shasum -a 256 * > SHA256SUMS.txt)
+
+          {
+            echo "### macOS Desktop Artifacts (\`${VERSION}\`)"
+            echo ""
+            echo "| File | SHA256 |"
+            echo "| --- | --- |"
+            while read -r sum file; do
+              echo "| \`${file}\` | \`${sum}\` |"
+            done < dist/SHA256SUMS.txt
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload macOS Desktop artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: agyhub-desktop-macos-${{ needs.prepare-web.outputs.version }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
