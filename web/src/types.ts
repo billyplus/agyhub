@@ -94,6 +94,10 @@ export interface DesktopState {
   isDesktop: boolean
   mode: DesktopMode
   remoteUrl: string
+  remoteWithAgent: boolean
+  hasRemoteAgentToken?: boolean
+  remoteAgentStatus?: 'disabled' | 'waiting_auth' | 'connecting' | 'connected' | 'error' | ''
+  remoteAgentError?: string
   localListen: string
   localActualPort?: string
   localAgentWsUrl?: string
@@ -110,6 +114,9 @@ export interface DesktopState {
 export interface DesktopConfigPayload {
   mode: DesktopMode
   remoteUrl: string
+  remoteWithAgent: boolean
+  remoteAgentToken?: string
+  clearRemoteAgentToken?: boolean
   localListen: string
   localWithAgent: boolean
   localDataDir: string

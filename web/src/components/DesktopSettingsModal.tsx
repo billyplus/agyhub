@@ -21,6 +21,9 @@ export const DesktopSettingsModal: React.FC<DesktopSettingsModalProps> = ({
 }) => {
   const [mode, setMode] = useState<DesktopMode>('local')
   const [remoteUrl, setRemoteUrl] = useState('')
+  const [remoteWithAgent, setRemoteWithAgent] = useState(true)
+  const [remoteAgentToken, setRemoteAgentToken] = useState('')
+  const [clearRemoteAgentToken, setClearRemoteAgentToken] = useState(false)
   const [localListen, setLocalListen] = useState('127.0.0.1:18300')
   const [localWithAgent, setLocalWithAgent] = useState(true)
   const [localDataDir, setLocalDataDir] = useState('')
@@ -36,6 +39,9 @@ export const DesktopSettingsModal: React.FC<DesktopSettingsModalProps> = ({
     if (open && state) {
       setMode(state.mode)
       setRemoteUrl(state.remoteUrl ?? '')
+      setRemoteWithAgent(state.remoteWithAgent ?? true)
+      setRemoteAgentToken('')
+      setClearRemoteAgentToken(false)
       setLocalListen(state.localListen || '127.0.0.1:18300')
       setLocalWithAgent(state.localWithAgent)
       setLocalDataDir(state.localDataDir ?? '')
@@ -57,6 +63,9 @@ export const DesktopSettingsModal: React.FC<DesktopSettingsModalProps> = ({
       await onSave({
         mode,
         remoteUrl: remoteUrl.trim(),
+        remoteWithAgent,
+        remoteAgentToken: clearRemoteAgentToken ? '' : remoteAgentToken.trim(),
+        clearRemoteAgentToken,
         localListen: localListen.trim() || '127.0.0.1:18300',
         localWithAgent,
         localDataDir: localDataDir.trim(),
@@ -226,20 +235,83 @@ export const DesktopSettingsModal: React.FC<DesktopSettingsModalProps> = ({
               </label>
             </div>
           ) : (
-            <div className="space-y-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4">
-              <label className="block text-xs font-medium text-slate-600 dark:text-slate-300">
-                远程 AgyHub Server 地址
+            <div className="space-y-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
+                  远程 AgyHub Server 地址
+                </label>
+                <input
+                  type="text"
+                  value={remoteUrl}
+                  onChange={(e) => setRemoteUrl(e.target.value)}
+                  placeholder="例如 http://192.168.1.10:18300 或 https://agyhub.example.com"
+                  required
+                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono text-xs text-slate-900 dark:text-slate-100 focus:border-violet-500 focus:outline-none"
+                />
+              </div>
+
+              <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={remoteWithAgent}
+                  onChange={(e) => setRemoteWithAgent(e.target.checked)}
+                  className="rounded accent-violet-600"
+                />
+                同时在本机运行内置 Agent（自动接入远程 Server，纳管当前电脑的 agy --hub）
               </label>
-              <input
-                type="text"
-                value={remoteUrl}
-                onChange={(e) => setRemoteUrl(e.target.value)}
-                placeholder="例如 http://192.168.1.10:18300 或 https://agyhub.example.com"
-                required
-                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono text-xs text-slate-900 dark:text-slate-100 focus:border-violet-500 focus:outline-none"
-              />
+
+              {remoteWithAgent && (
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
+                    远程 Agent 接入 Token（可选，留空则在登录后自动获取）
+                  </label>
+                  <input
+                    type="password"
+                    value={remoteAgentToken}
+                    disabled={clearRemoteAgentToken}
+                    onChange={(e) => setRemoteAgentToken(e.target.value)}
+                    placeholder={
+                      state.hasRemoteAgentToken
+                        ? '已保存 Token（留空保持不变，或登录后自动同步）'
+                        : '留空将在连接 / 登录远程 Server 后自动获取'
+                    }
+                    className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono text-xs text-slate-900 dark:text-slate-100 focus:border-violet-500 focus:outline-none disabled:opacity-50"
+                  />
+                  {state.hasRemoteAgentToken && (
+                    <label className="mt-1 inline-flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={clearRemoteAgentToken}
+                        onChange={(e) => setClearRemoteAgentToken(e.target.checked)}
+                        className="rounded accent-rose-500"
+                      />
+                      清除已保存的远程 Agent Token
+                    </label>
+                  )}
+                </div>
+              )}
+
+              {state.mode === 'remote' && state.remoteWithAgent && state.remoteAgentStatus && (
+                <div
+                  className={`rounded-lg border px-3 py-2 text-[11px] ${
+                    state.remoteAgentStatus === 'connected'
+                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300'
+                      : state.remoteAgentStatus === 'error'
+                        ? 'border-rose-500/30 bg-rose-500/10 text-rose-500'
+                        : 'border-violet-500/30 bg-violet-500/10 text-violet-600 dark:text-violet-300'
+                  }`}
+                >
+                  {state.remoteAgentStatus === 'connected' && '本机内置 Agent 已连接远程 Server'}
+                  {state.remoteAgentStatus === 'connecting' && '本机内置 Agent 正在连接远程 Server...'}
+                  {state.remoteAgentStatus === 'waiting_auth' &&
+                    '等待在主窗口登录远程 Server，登录后将自动获取 Agent Token 并接入'}
+                  {state.remoteAgentStatus === 'error' &&
+                    `本机内置 Agent 连接异常: ${state.remoteAgentError || '未知错误'}`}
+                </div>
+              )}
+
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                切换后若远程 Server 开启了密码保护，会在主窗口弹出登录页，登录态将自动同步至系统托盘菜单。
+                切换后若远程 Server 开启了密码保护，会在主窗口弹出登录页，登录态与 Agent Token 将自动同步至本机 Agent 与系统托盘菜单。
               </p>
             </div>
           )}

@@ -74,13 +74,12 @@ export const App: React.FC = () => {
     } catch {
       setAuth({ authRequired: false, authenticated: true })
     }
+    const ds = await api.getDesktopState()
+    if (ds) setDesktopState(ds)
   }, [])
 
   useEffect(() => {
     void refreshAuth()
-    void api.getDesktopState().then((ds) => {
-      if (ds) setDesktopState(ds)
-    })
   }, [refreshAuth])
 
   const wsEnabled = Boolean(auth && (!auth.authRequired || auth.authenticated))
