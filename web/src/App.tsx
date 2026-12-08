@@ -140,14 +140,15 @@ export const App: React.FC = () => {
     const prevMode = desktopState?.mode
     const prevRemote = desktopState?.remoteUrl
     const prevListen = desktopState?.localListen
-    const prevPassword = desktopState?.localPassword
+    const prevHasPassword = desktopState?.hasLocalPassword
     const next = await api.saveDesktopConfig(cfg)
     setDesktopState(next)
     const runtimeChanged =
       prevMode !== next.mode ||
       prevRemote !== next.remoteUrl ||
       prevListen !== next.localListen ||
-      prevPassword !== next.localPassword
+      prevHasPassword !== next.hasLocalPassword ||
+      Boolean(cfg.localPassword)
     if (runtimeChanged) {
       window.location.reload()
     } else {

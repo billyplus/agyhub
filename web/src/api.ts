@@ -51,6 +51,7 @@ export const api = {
   getOpenUrl: (id: string, mode?: AccessMode) =>
     request<{ url: string }>(
       `/api/nodes/${encodeURIComponent(id)}/open-url${mode ? `?mode=${encodeURIComponent(mode)}` : ''}`,
+      { method: 'POST' },
     ),
   getLogs: (id: string) =>
     request<{ logs: LogEntry[]; cached?: boolean }>(`/api/nodes/${encodeURIComponent(id)}/logs`),

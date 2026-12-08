@@ -50,7 +50,7 @@ func DefaultConfig(baseDir string) (Config, error) {
 	return Config{
 		Mode:            ModeLocal,
 		RemoteURL:       "",
-		LocalListen:     ":18300",
+		LocalListen:     "127.0.0.1:18300",
 		LocalWithAgent:  true,
 		LocalDataDir:    filepath.Join(baseDir, "data"),
 		LocalAgentToken: tok,

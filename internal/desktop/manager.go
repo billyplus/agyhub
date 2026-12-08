@@ -25,30 +25,29 @@ import (
 	"agyhub/internal/server"
 )
 
-// HubWindowInfo describes an open in-app native Hub window.
+// HubWindowInfo describes an open in-app native Hub window (excluding sensitive URLs).
 type HubWindowInfo struct {
 	NodeID string `json:"nodeId"`
 	Title  string `json:"title"`
-	URL    string `json:"url"`
 }
 
 // DesktopState is exposed to the Web UI via /_desktop/state so the same React
 // frontend seamlessly gains desktop mode controls when hosted inside AgyHub Desktop.
 type DesktopState struct {
-	IsDesktop       bool            `json:"isDesktop"`
-	Mode            Mode            `json:"mode"`
-	RemoteURL       string          `json:"remoteUrl"`
-	LocalListen     string          `json:"localListen"`
-	LocalActualPort string          `json:"localActualPort,omitempty"`
-	LocalAgentWSURL string          `json:"localAgentWsUrl,omitempty"`
-	LocalWithAgent  bool            `json:"localWithAgent"`
-	LocalDataDir    string          `json:"localDataDir"`
-	LocalAgentToken string          `json:"localAgentToken,omitempty"`
-	LocalPassword   string          `json:"localPassword,omitempty"`
-	OpenHubInApp    bool            `json:"openHubInApp"`
-	MinimizeToTray  bool            `json:"minimizeToTray"`
-	RuntimeError    string          `json:"runtimeError,omitempty"`
-	OpenWindows     []HubWindowInfo `json:"openWindows,omitempty"`
+	IsDesktop        bool            `json:"isDesktop"`
+	Mode             Mode            `json:"mode"`
+	RemoteURL        string          `json:"remoteUrl"`
+	LocalListen      string          `json:"localListen"`
+	LocalActualPort  string          `json:"localActualPort,omitempty"`
+	LocalAgentWSURL  string          `json:"localAgentWsUrl,omitempty"`
+	LocalWithAgent   bool            `json:"localWithAgent"`
+	LocalDataDir     string          `json:"localDataDir"`
+	LocalAgentToken  string          `json:"localAgentToken,omitempty"`
+	HasLocalPassword bool            `json:"hasLocalPassword"`
+	OpenHubInApp     bool            `json:"openHubInApp"`
+	MinimizeToTray   bool            `json:"minimizeToTray"`
+	RuntimeError     string          `json:"runtimeError,omitempty"`
+	OpenWindows      []HubWindowInfo `json:"openWindows,omitempty"`
 }
 
 // Hooks connects Manager runtime events to the Wails v3 application shell.
@@ -80,12 +79,12 @@ type Manager struct {
 	runtimeWG     sync.WaitGroup
 	runtimeError  string
 
-	localStore     *server.SQLiteStore
-	localHub       *server.Hub
-	localHTTP      *http.Server
-	localHandler   http.Handler
-	localPort      string
-	localAgentURL  string
+	localStore    *server.SQLiteStore
+	localHub      *server.Hub
+	localHTTP     *http.Server
+	localHandler  http.Handler
+	localPort     string
+	localAgentURL string
 
 	remoteTarget *url.URL
 	remoteProxy  *httputil.ReverseProxy
@@ -113,8 +112,9 @@ func NewManager(baseDir string, uiFS fs.FS) (*Manager, error) {
 		cfg:       cfg,
 	}
 
+	bridgeHost := ln.Addr().String()
 	m.bridgeSrv = &http.Server{
-		Handler:           m.buildBridgeHandler(),
+		Handler:           localhostBridgeGuard(bridgeHost, m.buildBridgeHandler()),
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 
@@ -168,21 +168,26 @@ func (m *Manager) State() DesktopState {
 		wins = hooks.OnListHubWindows()
 	}
 
+	agentToken := ""
+	if cfg.Mode == ModeLocal {
+		agentToken = cfg.LocalAgentToken
+	}
+
 	return DesktopState{
-		IsDesktop:       true,
-		Mode:            cfg.Mode,
-		RemoteURL:       cfg.RemoteURL,
-		LocalListen:     cfg.LocalListen,
-		LocalActualPort: port,
-		LocalAgentWSURL: wsURL,
-		LocalWithAgent:  cfg.LocalWithAgent,
-		LocalDataDir:    cfg.LocalDataDir,
-		LocalAgentToken: cfg.LocalAgentToken,
-		LocalPassword:   cfg.LocalPassword,
-		OpenHubInApp:    cfg.OpenHubInApp,
-		MinimizeToTray:  cfg.MinimizeToTray,
-		RuntimeError:    rtErr,
-		OpenWindows:     wins,
+		IsDesktop:        true,
+		Mode:             cfg.Mode,
+		RemoteURL:        cfg.RemoteURL,
+		LocalListen:      cfg.LocalListen,
+		LocalActualPort:  port,
+		LocalAgentWSURL:  wsURL,
+		LocalWithAgent:   cfg.LocalWithAgent,
+		LocalDataDir:     cfg.LocalDataDir,
+		LocalAgentToken:  agentToken,
+		HasLocalPassword: cfg.LocalPassword != "",
+		OpenHubInApp:     cfg.OpenHubInApp,
+		MinimizeToTray:   cfg.MinimizeToTray,
+		RuntimeError:     rtErr,
+		OpenWindows:      wins,
 	}
 }
 
@@ -219,7 +224,7 @@ func (m *Manager) ResolveOpenURL(nodeID string) (string, error) {
 		if port != "" {
 			host = net.JoinHostPort(host, port)
 		}
-		return hub.GetOpenURL(nodeID, host)
+		return hub.GetOpenURL(context.Background(), nodeID, host, "http")
 	}
 
 	if remoteTarget == nil {
@@ -263,6 +268,10 @@ func (m *Manager) ApplyConfig(next Config) (DesktopState, error) {
 	}
 	normalizeConfig(&next, def)
 
+	if next.Mode == ModeLocal && isNonLoopbackListenAddr(next.LocalListen) && strings.TrimSpace(next.LocalPassword) == "" {
+		m.mu.Unlock()
+		return DesktopState{}, errors.New("本地 Server 监听非回环地址时必须设置访问密码 (localPassword)")
+	}
 	if next.Mode == ModeRemote {
 		if next.RemoteURL == "" {
 			m.mu.Unlock()
@@ -373,7 +382,7 @@ func (m *Manager) startLocalLocked(ctx context.Context) {
 
 	hub, err := server.NewHub(store, server.TunnelConfig{
 		Enabled:   true,
-		Bind:      "0.0.0.0",
+		Bind:      "127.0.0.1",
 		PortStart: 19001,
 		PortEnd:   19999,
 	})
@@ -592,10 +601,17 @@ func (m *Manager) buildBridgeHandler() http.Handler {
 	})
 
 	mux.HandleFunc("POST /_desktop/config", func(w http.ResponseWriter, r *http.Request) {
-		var next Config
-		if err := json.NewDecoder(r.Body).Decode(&next); err != nil {
+		var body struct {
+			Config
+			ClearLocalPassword bool `json:"clearLocalPassword"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeDesktopJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
 			return
+		}
+		next := body.Config
+		if next.LocalPassword == "" && !body.ClearLocalPassword {
+			next.LocalPassword = m.Config().LocalPassword
 		}
 		state, err := m.ApplyConfig(next)
 		if err != nil {
@@ -692,9 +708,12 @@ func (m *Manager) buildBridgeHandler() http.Handler {
 		}
 
 		if localHandler != nil {
-			// Rewrite Host so server.GetOpenURL produces 127.0.0.1:<localPort> rather than the internal bridge port.
+			// Rewrite Host and Origin so server.GetOpenURL and UI WS origin checks match the local server port.
 			if localPort != "" {
 				r.Host = net.JoinHostPort("127.0.0.1", localPort)
+				if r.Header.Get("Origin") != "" {
+					r.Header.Set("Origin", "http://"+r.Host)
+				}
 			}
 			localHandler.ServeHTTP(w, r)
 			return
@@ -743,6 +762,50 @@ func nodesDigest(nodes []protocol.NodeInfo) string {
 
 func writeDesktopJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func localhostBridgeGuard(bridgeHost string, next http.Handler) http.Handler {
+	_, bridgePort, _ := net.SplitHostPort(bridgeHost)
+	localhostHost := net.JoinHostPort("localhost", bridgePort)
+
+	isAllowedHost := func(h string) bool {
+		return strings.EqualFold(h, bridgeHost) || strings.EqualFold(h, localhostHost)
+	}
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isAllowedHost(r.Host) {
+			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			if strings.EqualFold(origin, "null") {
+				http.Error(w, "forbidden origin", http.StatusForbidden)
+				return
+			}
+			u, err := url.Parse(origin)
+			if err != nil || !isAllowedHost(u.Host) {
+				http.Error(w, "forbidden origin", http.StatusForbidden)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isNonLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return true
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		return true
+	}
+	if strings.EqualFold(host, "localhost") {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip == nil || !ip.IsLoopback()
 }

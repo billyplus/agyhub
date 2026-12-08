@@ -99,7 +99,7 @@ func TestServerAgentRPCAuthAndTokenIsolation(t *testing.T) {
 			if msg.Type == protocol.MsgCommand {
 				var cmd protocol.CommandPayload
 				_ = json.Unmarshal(msg.Payload, &cmd)
-				reply, _ := protocol.EncodeMessage(protocol.MsgCommandResult, msg.RequestID, protocol.CommandResultPayload{
+				payload := protocol.CommandResultPayload{
 					OK: true,
 					Node: &protocol.NodeInfo{
 						ID:        "node-win-1",
@@ -112,7 +112,11 @@ func TestServerAgentRPCAuthAndTokenIsolation(t *testing.T) {
 						ProxyPort: 18319,
 						ProxyHost: "192.168.1.10",
 					},
-				})
+				}
+				if cmd.Action == protocol.ActionIssueProxyTicket {
+					payload.ProxyTicket = "one-time-ticket-1"
+				}
+				reply, _ := protocol.EncodeMessage(protocol.MsgCommandResult, msg.RequestID, payload)
 				_ = agentConn.WriteJSON(reply)
 			}
 		}
@@ -172,19 +176,54 @@ func TestServerAgentRPCAuthAndTokenIsolation(t *testing.T) {
 		t.Fatalf("unexpected nodes payload: %+v", nodesBody.Nodes)
 	}
 
-	// 6. /api/nodes/{id}/open-url returns the assembled URL with token.
-	openResp, err := client.Get(srv.URL + "/api/nodes/node-win-1/open-url")
+	// 6. /api/nodes/{id}/open-url returns the assembled URL with token and no-store cache headers.
+	openResp, err := client.Post(srv.URL+"/api/nodes/node-win-1/open-url", "application/json", nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if cc := openResp.Header.Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+		t.Fatalf("expected no-store Cache-Control header, got %q", cc)
 	}
 	var openBody struct {
 		URL string `json:"url"`
 	}
 	_ = json.NewDecoder(openResp.Body).Decode(&openBody)
 	_ = openResp.Body.Close()
-	expectedURL := "http://192.168.1.10:18319/#t=" + secretHubToken
+	expectedURL := "http://192.168.1.10:18319/_agyhub/auth?ticket=one-time-ticket-1#t=" + secretHubToken
 	if openBody.URL != expectedURL {
 		t.Fatalf("expected open URL %q, got %q", expectedURL, openBody.URL)
+	}
+
+	// 6a. Login rate limiting blocks repeated failures from the same IP.
+	rlClient := &http.Client{}
+	for i := 0; i < 5; i++ {
+		r, err := rlClient.Post(srv.URL+"/api/auth/login", "application/json", bytes.NewBufferString(`{"password":"wrong"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: expected 401, got %d", i+1, r.StatusCode)
+		}
+	}
+	blockedResp, err := rlClient.Post(srv.URL+"/api/auth/login", "application/json", bytes.NewBufferString(`{"password":"ui-pass"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = blockedResp.Body.Close()
+	if blockedResp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after 5 failed login attempts, got %d", blockedResp.StatusCode)
+	}
+
+	// 6b. Authenticated cross-origin /ws/ui connection must still be rejected (CSWSH protection).
+	uiWSURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/ui"
+	wsDialer := &websocket.Dialer{Jar: jar}
+	if _, wsResp, err := wsDialer.Dial(uiWSURL, http.Header{
+		"Origin": {"https://evil.example.com"},
+	}); err == nil {
+		t.Fatal("expected cross-origin /ws/ui dial to fail")
+	} else if wsResp != nil && wsResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin /ws/ui, got %d", wsResp.StatusCode)
 	}
 
 	// 7. Stop command RPC updates state to stopped.
@@ -375,11 +414,81 @@ func TestReverseTunnelEndToEndHTTPAndWebSocket(t *testing.T) {
 		t.Fatalf("expected tunnel connected with allocated port, got %+v", node)
 	}
 
-	// 5. Send HTTP request through Server's tunnel gateway port.
+	// 5. Direct unauthenticated HTTP/WS request through Server's tunnel gateway must fail with 401.
 	tunnelAddr := fmt.Sprintf("127.0.0.1:%d", node.TunnelPort)
+	unauthTunnelResp, err := http.Get("http://" + tunnelAddr + "/index.html")
+	if err != nil {
+		t.Fatalf("unauthenticated HTTP through tunnel failed: %v", err)
+	}
+	_ = unauthTunnelResp.Body.Close()
+	if unauthTunnelResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated tunnel HTTP, got %d", unauthTunnelResp.StatusCode)
+	}
+
+	// Provide a hubToken on the node entry so open-url issues a real single-use ticket via the agent RPC.
+	hub.mu.Lock()
+	hub.nodes["node-tunnel-1"].hubToken = "tunnel-hub-secret"
+	hub.mu.Unlock()
+
+	// 5a. Verify HTTPS X-Forwarded-Proto produces an https:// ticket URL.
+	httpsOpenReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/nodes/node-tunnel-1/open-url", nil)
+	httpsOpenReq.Header.Set("X-Forwarded-Proto", "https")
+	httpsOpenResp, err := http.DefaultClient.Do(httpsOpenReq)
+	if err != nil {
+		t.Fatalf("HTTPS open-url failed: %v", err)
+	}
+	var httpsOpenBody struct {
+		URL string `json:"url"`
+	}
+	_ = json.NewDecoder(httpsOpenResp.Body).Decode(&httpsOpenBody)
+	_ = httpsOpenResp.Body.Close()
+	if !strings.HasPrefix(httpsOpenBody.URL, "https://") || !strings.Contains(httpsOpenBody.URL, "/_agyhub/auth?ticket=") {
+		t.Fatalf("expected https one-time ticket URL, got %q", httpsOpenBody.URL)
+	}
+
+	// 5b. Obtain an HTTP ticket URL, exchange the one-time ticket on the tunnel port, and verify HTTP/WS work.
+	openResp, err := http.Post(srv.URL+"/api/nodes/node-tunnel-1/open-url", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var openBody struct {
+		URL string `json:"url"`
+	}
+	_ = json.NewDecoder(openResp.Body).Decode(&openBody)
+	_ = openResp.Body.Close()
+	parsedOpen, err := url.Parse(openBody.URL)
+	if err != nil || parsedOpen.Query().Get("ticket") == "" {
+		t.Fatalf("expected valid ticket URL, got %q (err=%v)", openBody.URL, err)
+	}
+
+	tunnelJar, _ := cookiejar.New(nil)
+	tunnelClient := &http.Client{Jar: tunnelJar}
+	authTunnelReq, _ := http.NewRequest(http.MethodGet, "http://"+tunnelAddr+parsedOpen.RequestURI(), nil)
+	authTunnelReq.Host = "example-client.local:19001"
+	authTunnelResp, err := tunnelClient.Do(authTunnelReq)
+	if err != nil {
+		t.Fatalf("tunnel ticket exchange failed: %v", err)
+	}
+	authBody, _ := io.ReadAll(authTunnelResp.Body)
+	_ = authTunnelResp.Body.Close()
+	if authTunnelResp.StatusCode != http.StatusOK || string(authBody) != "hello-via-yamux-tunnel" {
+		t.Fatalf("expected 200 hello-via-yamux-tunnel after ticket redirect, got status=%d body=%q", authTunnelResp.StatusCode, string(authBody))
+	}
+
+	// Replaying the same single-use ticket must fail with 401.
+	replayResp, err := http.Get("http://" + tunnelAddr + parsedOpen.RequestURI())
+	if err != nil {
+		t.Fatalf("tunnel ticket replay check failed: %v", err)
+	}
+	_ = replayResp.Body.Close()
+	if replayResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when replaying tunnel ticket, got %d", replayResp.StatusCode)
+	}
+
 	req, _ := http.NewRequest(http.MethodGet, "http://"+tunnelAddr+"/index.html", nil)
+	req.Host = "example-client.local:19001"
 	req.Header.Set("Origin", "http://example-client.local:19001")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := tunnelClient.Do(req)
 	if err != nil {
 		t.Fatalf("HTTP through tunnel failed: %v", err)
 	}
@@ -393,8 +502,13 @@ func TestReverseTunnelEndToEndHTTPAndWebSocket(t *testing.T) {
 		t.Fatalf("expected rewritten Host/Origin %s, got host=%q origin=%q", expectedLocal, gotHost, gotOrigin)
 	}
 
-	// 6. Send WebSocket traffic through Server's tunnel gateway port.
-	wsConn, _, err := websocket.DefaultDialer.Dial("ws://"+tunnelAddr+"/ws", http.Header{
+	// 6. Send WebSocket traffic through Server's tunnel gateway port using authenticated session cookie.
+	tunnelOriginURL, _ := url.Parse("http://example-client.local:19001")
+	tunnelWSURL, _ := url.Parse("http://" + tunnelAddr)
+	tunnelJar.SetCookies(tunnelWSURL, tunnelJar.Cookies(tunnelOriginURL))
+	wsDialer := websocket.Dialer{Jar: tunnelJar}
+	wsConn, _, err := wsDialer.Dial("ws://"+tunnelAddr+"/ws", http.Header{
+		"Host":   {"example-client.local:19001"},
 		"Origin": {"http://example-client.local:19001"},
 	})
 	if err != nil {
@@ -410,6 +524,18 @@ func TestReverseTunnelEndToEndHTTPAndWebSocket(t *testing.T) {
 	}
 	if string(wsReply) != "tunnel-echo:hello" {
 		t.Fatalf("unexpected WS tunnel reply %q", string(wsReply))
+	}
+
+	// 6b. Cross-origin request over tunnel must be rejected with 403.
+	badTunnelReq, _ := http.NewRequest(http.MethodGet, "http://"+tunnelAddr+"/index.html", nil)
+	badTunnelReq.Header.Set("Origin", "https://evil.example.com")
+	badTunnelResp, err := tunnelClient.Do(badTunnelReq)
+	if err != nil {
+		t.Fatalf("cross-origin tunnel request failed unexpectedly: %v", err)
+	}
+	_ = badTunnelResp.Body.Close()
+	if badTunnelResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin tunnel request, got %d", badTunnelResp.StatusCode)
 	}
 
 	// 7. Verify PATCH /api/nodes/{id}/config can switch accessMode between lan_proxy and tunnel.

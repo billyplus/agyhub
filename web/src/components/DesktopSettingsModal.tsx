@@ -21,10 +21,11 @@ export const DesktopSettingsModal: React.FC<DesktopSettingsModalProps> = ({
 }) => {
   const [mode, setMode] = useState<DesktopMode>('local')
   const [remoteUrl, setRemoteUrl] = useState('')
-  const [localListen, setLocalListen] = useState(':18300')
+  const [localListen, setLocalListen] = useState('127.0.0.1:18300')
   const [localWithAgent, setLocalWithAgent] = useState(true)
   const [localDataDir, setLocalDataDir] = useState('')
   const [localPassword, setLocalPassword] = useState('')
+  const [clearLocalPassword, setClearLocalPassword] = useState(false)
   const [openHubInApp, setOpenHubInApp] = useState(true)
   const [minimizeToTray, setMinimizeToTray] = useState(true)
   const [saving, setSaving] = useState(false)
@@ -35,10 +36,11 @@ export const DesktopSettingsModal: React.FC<DesktopSettingsModalProps> = ({
     if (open && state) {
       setMode(state.mode)
       setRemoteUrl(state.remoteUrl ?? '')
-      setLocalListen(state.localListen || ':18300')
+      setLocalListen(state.localListen || '127.0.0.1:18300')
       setLocalWithAgent(state.localWithAgent)
       setLocalDataDir(state.localDataDir ?? '')
-      setLocalPassword(state.localPassword ?? '')
+      setLocalPassword('')
+      setClearLocalPassword(false)
       setOpenHubInApp(state.openHubInApp)
       setMinimizeToTray(state.minimizeToTray)
       setError('')
@@ -55,11 +57,12 @@ export const DesktopSettingsModal: React.FC<DesktopSettingsModalProps> = ({
       await onSave({
         mode,
         remoteUrl: remoteUrl.trim(),
-        localListen: localListen.trim() || ':18300',
+        localListen: localListen.trim() || '127.0.0.1:18300',
         localWithAgent,
         localDataDir: localDataDir.trim(),
         localAgentToken: state.localAgentToken,
-        localPassword,
+        localPassword: clearLocalPassword ? '' : localPassword,
+        clearLocalPassword,
         openHubInApp,
         minimizeToTray,
       })
@@ -162,10 +165,22 @@ export const DesktopSettingsModal: React.FC<DesktopSettingsModalProps> = ({
                   <input
                     type="password"
                     value={localPassword}
+                    disabled={clearLocalPassword}
                     onChange={(e) => setLocalPassword(e.target.value)}
-                    placeholder="留空则免密访问"
-                    className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono text-xs text-slate-900 dark:text-slate-100 focus:border-indigo-500 focus:outline-none"
+                    placeholder={state.hasLocalPassword ? '已设置密码（留空保持不变）' : '留空则免密访问'}
+                    className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono text-xs text-slate-900 dark:text-slate-100 focus:border-indigo-500 focus:outline-none disabled:opacity-50"
                   />
+                  {state.hasLocalPassword && (
+                    <label className="mt-1 inline-flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={clearLocalPassword}
+                        onChange={(e) => setClearLocalPassword(e.target.checked)}
+                        className="rounded accent-rose-500"
+                      />
+                      清除现有密码
+                    </label>
+                  )}
                 </div>
               </div>
 

@@ -70,6 +70,12 @@ func NewClient(cfg config.AgentConfig, buildCmd ...supervisor.CommandBuilder) (*
 		accessMode = protocol.AccessTunnel
 	case string(protocol.AccessDirectLAN):
 		accessMode = protocol.AccessDirectLAN
+	default:
+		if cfg.TunnelEnabled {
+			accessMode = protocol.AccessTunnel
+		} else {
+			accessMode = protocol.AccessDirectLAN
+		}
 	}
 
 	c := &Client{
@@ -216,8 +222,7 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 			case <-ticker.C:
 				s := c.supervisor.Snapshot()
 				msg, err := protocol.EncodeMessage(protocol.MsgHeartbeat, "", protocol.StatusPayload{
-					Node:     c.buildNodeInfo(s),
-					HubToken: s.HubToken,
+					Node: c.buildNodeInfo(s),
 				})
 				if err != nil {
 					continue
@@ -320,6 +325,14 @@ func (c *Client) handleCommand(ctx context.Context, msg protocol.Message) {
 		node := c.buildNodeInfo(snap)
 		res = protocol.CommandResultPayload{OK: true, Node: &node, HubToken: snap.HubToken}
 
+	case protocol.ActionIssueProxyTicket:
+		ticket, err := c.proxy.IssueTicket()
+		if err != nil {
+			res = protocol.CommandResultPayload{OK: false, Error: "issue proxy ticket failed: " + err.Error()}
+			break
+		}
+		res = protocol.CommandResultPayload{OK: true, ProxyTicket: ticket}
+
 	default:
 		res = protocol.CommandResultPayload{OK: false, Error: "unknown action: " + cmd.Action}
 	}
@@ -416,6 +429,7 @@ func (c *Client) buildNodeInfo(snap supervisor.StateSnapshot) protocol.NodeInfo 
 		HubPort:       snap.HubPort,
 		ProxyPort:     c.proxy.ListenPort(),
 		ProxyHost:     proxyHost,
+		ProxyScheme:   strings.ToLower(strings.TrimSpace(c.cfg.ProxyScheme)),
 		WorkDir:       snap.WorkDir,
 		AutoStart:     snap.AutoStart,
 		AutoRestart:   snap.AutoRestart,

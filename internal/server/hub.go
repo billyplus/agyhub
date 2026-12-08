@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -153,9 +154,10 @@ func (h *Hub) GetNode(id string) (protocol.NodeInfo, bool) {
 	return entry.info, true
 }
 
-// GetOpenURL constructs the direct browser URL (including the latest #t= token)
+// GetOpenURL constructs a one-time authenticated browser URL
+// (<scheme>://<host>:<port>/_agyhub/auth?ticket=<oneTime>#t=<token>)
 // for an online node whose agy --hub is running, supporting both LAN proxy and tunnel modes.
-func (h *Hub) GetOpenURL(id, requestHost string, modeOverride ...string) (string, error) {
+func (h *Hub) GetOpenURL(ctx context.Context, id, requestHost, requestScheme string, modeOverride ...string) (string, error) {
 	h.mu.RLock()
 	entry, ok := h.nodes[id]
 	if !ok {
@@ -178,6 +180,9 @@ func (h *Hub) GetOpenURL(id, requestHost string, modeOverride ...string) (string
 		mode = protocol.AccessMode(strings.TrimSpace(modeOverride[0]))
 	}
 
+	var scheme, host string
+	var port int
+
 	if mode == protocol.AccessTunnel {
 		if !h.tunnels.Enabled() {
 			return "", errors.New("reverse tunnel gateway is disabled on server")
@@ -188,23 +193,72 @@ func (h *Hub) GetOpenURL(id, requestHost string, modeOverride ...string) (string
 		if !info.TunnelConnected {
 			return "", errors.New("node reverse tunnel is not connected yet")
 		}
-		host := strings.TrimSpace(h.tunnels.PublicHost())
+		host = strings.TrimSpace(h.tunnels.PublicHost())
 		if host == "" {
 			host = extractHost(requestHost)
 		}
-		return fmt.Sprintf("http://%s/#t=%s", net.JoinHostPort(host, fmt.Sprintf("%d", info.TunnelPort)), token), nil
+		if !isSafeURLHost(host) {
+			return "", errors.New("invalid tunnel host")
+		}
+		port = info.TunnelPort
+		scheme = strings.ToLower(strings.TrimSpace(h.tunnels.PublicScheme()))
+		if scheme != "http" && scheme != "https" {
+			if strings.EqualFold(strings.TrimSpace(requestScheme), "https") {
+				scheme = "https"
+			} else {
+				scheme = "http"
+			}
+		}
+	} else {
+		host = strings.TrimSpace(info.ProxyHost)
+		if host == "" || host == "127.0.0.1" {
+			host = extractHost(requestHost)
+		}
+		if !isSafeURLHost(host) {
+			return "", errors.New("invalid proxy host")
+		}
+		port = info.ProxyPort
+		if port <= 0 {
+			port = info.HubPort
+		}
+		scheme = strings.ToLower(strings.TrimSpace(info.ProxyScheme))
+		if scheme != "http" && scheme != "https" {
+			scheme = "http"
+		}
 	}
 
-	host := strings.TrimSpace(info.ProxyHost)
-	if host == "" || host == "127.0.0.1" {
-		host = extractHost(requestHost)
+	cmdCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	res, err := h.SendCommand(cmdCtx, id, protocol.CommandPayload{Action: protocol.ActionIssueProxyTicket})
+	if err != nil {
+		return "", fmt.Errorf("issue proxy ticket: %w", err)
+	}
+	ticket := strings.TrimSpace(res.ProxyTicket)
+	if !res.OK || ticket == "" {
+		errMsg := res.Error
+		if errMsg == "" {
+			errMsg = "agent returned empty proxy ticket"
+		}
+		return "", errors.New(errMsg)
 	}
 
-	port := info.ProxyPort
-	if port <= 0 {
-		port = info.HubPort
+	return fmt.Sprintf(
+		"%s://%s/_agyhub/auth?ticket=%s#t=%s",
+		scheme,
+		net.JoinHostPort(host, fmt.Sprintf("%d", port)),
+		url.QueryEscape(ticket),
+		token,
+	), nil
+}
+
+func isSafeURLHost(host string) bool {
+	if host == "" {
+		return false
 	}
-	return fmt.Sprintf("http://%s/#t=%s", net.JoinHostPort(host, fmt.Sprintf("%d", port)), token), nil
+	if strings.ContainsAny(host, "/\\?#@ \t\r\n") {
+		return false
+	}
+	return true
 }
 
 func extractHost(requestHost string) string {
@@ -425,7 +479,17 @@ func (h *Hub) ServeAgentWS(w http.ResponseWriter, r *http.Request, upgrader webs
 			ac.nodeID = registeredID
 			h.registerAgent(ac, p.Node, p.HubToken)
 
-		case protocol.MsgHeartbeat, protocol.MsgStatus:
+		case protocol.MsgHeartbeat:
+			var p protocol.StatusPayload
+			if err := json.Unmarshal(msg.Payload, &p); err != nil || p.Node.ID == "" {
+				continue
+			}
+			if (p.Node.ProxyHost == "" || p.Node.ProxyHost == "127.0.0.1") && remoteIP != "" && remoteIP != "127.0.0.1" && remoteIP != "::1" {
+				p.Node.ProxyHost = remoteIP
+			}
+			h.updateNodeFromAgent(ac, p.Node, p.HubToken, p.HubToken != "")
+
+		case protocol.MsgStatus:
 			var p protocol.StatusPayload
 			if err := json.Unmarshal(msg.Payload, &p); err != nil || p.Node.ID == "" {
 				continue
@@ -520,6 +584,8 @@ func (h *Hub) registerAgent(ac *agentConn, info protocol.NodeInfo, hubToken stri
 	if info.AccessMode == "" {
 		if existingMode != "" {
 			info.AccessMode = existingMode
+		} else if h.tunnels.Enabled() {
+			info.AccessMode = protocol.AccessTunnel
 		} else {
 			info.AccessMode = protocol.AccessDirectLAN
 		}
@@ -618,6 +684,8 @@ func (h *Hub) updateNodeFromAgent(ac *agentConn, info protocol.NodeInfo, hubToke
 	if info.AccessMode == "" {
 		if entry.info.AccessMode != "" {
 			info.AccessMode = entry.info.AccessMode
+		} else if h.tunnels.Enabled() {
+			info.AccessMode = protocol.AccessTunnel
 		} else {
 			info.AccessMode = protocol.AccessDirectLAN
 		}

@@ -83,9 +83,9 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({ open, agentToken, on
           </div>
 
           <div className="rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 p-3 text-xs text-slate-600 dark:text-slate-400 space-y-1">
-            <p>• 如需指定节点名或局域网 IP，可附加 <code className="font-mono text-indigo-500">--name "家用Linux" --proxy-host 192.168.1.20</code></p>
-            <p>• 若节点位于 NAT 内网无法直接入站，可附加 <code className="font-mono text-violet-500">--access-mode tunnel</code> 默认经 Server yamux 反向隧道访问。</p>
-            <p>• 如当前浏览器通过 <code className="font-mono">127.0.0.1</code> 访问，请将命令中的地址改为局域网内其他机器可访问的 Server IP。</p>
+            <p>• <strong>安全建议</strong>：默认仅绑定本机回环地址并采用 <code className="font-mono text-violet-500">tunnel</code> 出站隧道模式与一次性票据校验；公网部署请前置 HTTPS/WSS 反向代理，并通过环境变量 <code className="font-mono text-amber-500">AGYHUB_TOKEN</code> 传入 Token。</p>
+            <p>• 默认访问模式为 <code className="font-mono text-violet-500">tunnel</code>（节点无需开放入站端口）；如需局域网/Tailscale 直连反代，可附加 <code className="font-mono text-indigo-500">--access-mode lan_proxy --proxy-bind 0.0.0.0 --proxy-host 192.168.1.20</code></p>
+            <p>• 如当前浏览器通过 <code className="font-mono">127.0.0.1</code> 访问，请将命令中的地址改为远程或内网可访问的 Server 地址。</p>
           </div>
         </div>
       </div>

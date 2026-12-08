@@ -29,14 +29,53 @@ func TestDesktopManagerLocalAndRemoteModeSwitch(t *testing.T) {
 
 	// Use ephemeral port and disable embedded agent for fast deterministic testing.
 	cfg := mgr.Config()
+	if cfg.LocalListen != "127.0.0.1:18300" {
+		t.Fatalf("expected secure loopback default LocalListen, got %q", cfg.LocalListen)
+	}
+	nonLoopbackCfg := cfg
+	nonLoopbackCfg.LocalListen = "0.0.0.0:18300"
+	nonLoopbackCfg.LocalPassword = ""
+	if _, err := mgr.ApplyConfig(nonLoopbackCfg); err == nil {
+		t.Fatal("expected ApplyConfig to reject non-loopback LocalListen without LocalPassword")
+	}
+
 	cfg.LocalListen = "127.0.0.1:0"
 	cfg.LocalWithAgent = false
+	cfg.LocalPassword = "super-secret-ui-password"
 	state, err := mgr.ApplyConfig(cfg)
 	if err != nil {
 		t.Fatalf("ApplyConfig local failed: %v", err)
 	}
-	if !state.IsDesktop || state.Mode != ModeLocal || state.LocalActualPort == "" {
+	if !state.IsDesktop || state.Mode != ModeLocal || state.LocalActualPort == "" || !state.HasLocalPassword {
 		t.Fatalf("unexpected initial local state: %+v", state)
+	}
+
+	// Verify /_desktop/state never exposes LocalPassword in plaintext, and blocks cross-origin requests.
+	stateResp, err := http.Get(mgr.BridgeURL() + "/_desktop/state")
+	if err != nil {
+		t.Fatalf("bridge state failed: %v", err)
+	}
+	stateRaw, _ := io.ReadAll(stateResp.Body)
+	_ = stateResp.Body.Close()
+	if strings.Contains(string(stateRaw), "super-secret-ui-password") {
+		t.Fatalf("/_desktop/state leaked plaintext localPassword: %s", string(stateRaw))
+	}
+
+	badReq, _ := http.NewRequest(http.MethodGet, mgr.BridgeURL()+"/_desktop/state", nil)
+	badReq.Header.Set("Origin", "https://evil.example.com")
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatalf("bridge cross-origin check failed: %v", err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin bridge request, got %d", badResp.StatusCode)
+	}
+
+	// Clear LocalPassword for the remaining local/remote switch test.
+	cfg.LocalPassword = ""
+	if _, err := mgr.ApplyConfig(cfg); err != nil {
+		t.Fatalf("clear LocalPassword failed: %v", err)
 	}
 
 	// Verify /_desktop/state and /api/health work through bridge.

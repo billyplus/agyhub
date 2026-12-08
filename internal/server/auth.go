@@ -10,19 +10,35 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 const (
 	sessionCookieName = "agyhub_session"
 	sessionTTL        = 7 * 24 * time.Hour
+
+	maxLoginFailures   = 5
+	loginWindow        = 1 * time.Minute
+	loginBlockDuration = 1 * time.Minute
+	maxRateLimitIPs    = 1024
 )
 
-// AuthManager handles Agent Bearer token validation and UI session cookie signing.
+type loginAttempt struct {
+	failures    int
+	windowStart time.Time
+	blockedTill time.Time
+}
+
+// AuthManager handles Agent Bearer token validation, UI session cookie signing,
+// and per-IP login rate limiting.
 type AuthManager struct {
 	agentToken string
 	password   string
 	secret     []byte
+
+	loginMu       sync.Mutex
+	loginAttempts map[string]*loginAttempt
 }
 
 // NewAuthManager initializes authentication settings. When password is empty,
@@ -35,10 +51,78 @@ func NewAuthManager(agentToken, password string) *AuthManager {
 		secret = sum[:]
 	}
 	return &AuthManager{
-		agentToken: agentToken,
-		password:   password,
-		secret:     secret,
+		agentToken:    agentToken,
+		password:      password,
+		secret:        secret,
+		loginAttempts: make(map[string]*loginAttempt),
 	}
+}
+
+// CheckLoginAllowed returns whether ip is permitted to attempt login and, if blocked,
+// the remaining cooldown duration.
+func (a *AuthManager) CheckLoginAllowed(ip string) (bool, time.Duration) {
+	if ip == "" {
+		return true, 0
+	}
+	now := time.Now()
+	a.loginMu.Lock()
+	defer a.loginMu.Unlock()
+	rec, ok := a.loginAttempts[ip]
+	if !ok {
+		return true, 0
+	}
+	if now.Before(rec.blockedTill) {
+		return false, rec.blockedTill.Sub(now)
+	}
+	if now.Sub(rec.windowStart) > loginWindow {
+		delete(a.loginAttempts, ip)
+	}
+	return true, 0
+}
+
+// RecordLoginFailure increments the failed login count for ip and blocks further attempts
+// once maxLoginFailures is reached within loginWindow.
+func (a *AuthManager) RecordLoginFailure(ip string) {
+	if ip == "" {
+		return
+	}
+	now := time.Now()
+	a.loginMu.Lock()
+	defer a.loginMu.Unlock()
+
+	if len(a.loginAttempts) >= maxRateLimitIPs {
+		for k, v := range a.loginAttempts {
+			if now.After(v.blockedTill) && now.Sub(v.windowStart) > loginWindow {
+				delete(a.loginAttempts, k)
+			}
+		}
+		if len(a.loginAttempts) >= maxRateLimitIPs {
+			for k := range a.loginAttempts {
+				delete(a.loginAttempts, k)
+				break
+			}
+		}
+	}
+
+	rec, ok := a.loginAttempts[ip]
+	if !ok || now.Sub(rec.windowStart) > loginWindow {
+		rec = &loginAttempt{windowStart: now}
+		a.loginAttempts[ip] = rec
+	}
+	rec.failures++
+	if rec.failures >= maxLoginFailures {
+		rec.blockedTill = now.Add(loginBlockDuration)
+	}
+}
+
+// ResetLoginAttempts clears recorded login failures for ip after a successful login.
+func (a *AuthManager) ResetLoginAttempts(ip string) {
+	if ip == "" {
+		return
+	}
+	a.loginMu.Lock()
+	delete(a.loginAttempts, ip)
+	a.loginMu.Unlock()
 }
 
 // UIAuthRequired returns true when a Web UI password is configured.

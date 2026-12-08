@@ -23,16 +23,18 @@ type Config struct {
 
 // ServerConfig configures the AgyHub control server and embedded Web UI.
 type ServerConfig struct {
-	Listen          string `yaml:"listen"`
-	AgentToken      string `yaml:"agent_token"`
-	Password        string `yaml:"password"`
-	DataDir         string `yaml:"data_dir"`
-	WithAgent       bool   `yaml:"with_agent"`
-	TunnelEnabled   bool   `yaml:"tunnel_enabled"`
-	TunnelBind      string `yaml:"tunnel_bind"`
-	TunnelHost      string `yaml:"tunnel_host"`
-	TunnelPortStart int    `yaml:"tunnel_port_start"`
-	TunnelPortEnd   int    `yaml:"tunnel_port_end"`
+	Listen              string `yaml:"listen"`
+	AgentToken          string `yaml:"agent_token"`
+	Password            string `yaml:"password"`
+	AllowInsecureNoAuth bool   `yaml:"allow_insecure_no_auth"`
+	DataDir             string `yaml:"data_dir"`
+	WithAgent           bool   `yaml:"with_agent"`
+	TunnelEnabled       bool   `yaml:"tunnel_enabled"`
+	TunnelBind          string `yaml:"tunnel_bind"`
+	TunnelHost          string `yaml:"tunnel_host"`
+	TunnelScheme        string `yaml:"tunnel_scheme"`
+	TunnelPortStart     int    `yaml:"tunnel_port_start"`
+	TunnelPortEnd       int    `yaml:"tunnel_port_end"`
 }
 
 // AgentConfig configures a AgyHub node agent supervising local agy --hub.
@@ -47,6 +49,7 @@ type AgentConfig struct {
 	ProxyBind     string `yaml:"proxy_bind"`
 	ProxyPort     int    `yaml:"proxy_port"`
 	ProxyHost     string `yaml:"proxy_host"`
+	ProxyScheme   string `yaml:"proxy_scheme"`
 	AccessMode    string `yaml:"access_mode"`
 	TunnelEnabled bool   `yaml:"tunnel_enabled"`
 	AutoStart     bool   `yaml:"auto_start"`
@@ -54,15 +57,15 @@ type AgentConfig struct {
 	DataDir       string `yaml:"data_dir"`
 }
 
-// Default returns sensible defaults for Server and Agent.
+// Default returns secure-by-default settings for Server and Agent.
 func Default() Config {
 	hostname, _ := os.Hostname()
 	return Config{
 		Server: ServerConfig{
-			Listen:          ":18300",
+			Listen:          "127.0.0.1:18300",
 			DataDir:         "data",
 			TunnelEnabled:   true,
-			TunnelBind:      "0.0.0.0",
+			TunnelBind:      "127.0.0.1",
 			TunnelPortStart: 19001,
 			TunnelPortEnd:   19999,
 		},
@@ -70,8 +73,9 @@ func Default() Config {
 			ServerURL:     "ws://127.0.0.1:18300/ws/agent",
 			Name:          hostname,
 			HubPort:       18318,
-			ProxyBind:     "0.0.0.0",
+			ProxyBind:     "127.0.0.1",
 			ProxyPort:     18319,
+			AccessMode:    "tunnel",
 			TunnelEnabled: true,
 			AutoStart:     false,
 			AutoRestart:   true,
@@ -113,6 +117,9 @@ func applyEnv(cfg *Config) {
 	if v := os.Getenv("AGYHUB_SERVER_PASSWORD"); v != "" {
 		cfg.Server.Password = v
 	}
+	if v := os.Getenv("AGYHUB_ALLOW_INSECURE_NO_AUTH"); v != "" {
+		cfg.Server.AllowInsecureNoAuth = parseBool(v)
+	}
 	if v := os.Getenv("AGYHUB_DATA_DIR"); v != "" {
 		cfg.Server.DataDir = v
 		cfg.Agent.DataDir = v
@@ -151,6 +158,9 @@ func applyEnv(cfg *Config) {
 	if v := os.Getenv("AGYHUB_PROXY_HOST"); v != "" {
 		cfg.Agent.ProxyHost = v
 	}
+	if v := os.Getenv("AGYHUB_PROXY_SCHEME"); v != "" {
+		cfg.Agent.ProxyScheme = v
+	}
 	if v := os.Getenv("AGYHUB_AUTO_START"); v != "" {
 		cfg.Agent.AutoStart = parseBool(v)
 	}
@@ -167,6 +177,9 @@ func applyEnv(cfg *Config) {
 	}
 	if v := os.Getenv("AGYHUB_TUNNEL_HOST"); v != "" {
 		cfg.Server.TunnelHost = v
+	}
+	if v := os.Getenv("AGYHUB_TUNNEL_SCHEME"); v != "" {
+		cfg.Server.TunnelScheme = v
 	}
 	if v := os.Getenv("AGYHUB_TUNNEL_PORT_START"); v != "" {
 		if p, err := strconv.Atoi(v); err == nil && p > 0 {
@@ -185,14 +198,15 @@ func applyEnv(cfg *Config) {
 
 func normalize(cfg *Config) {
 	if cfg.Server.Listen == "" {
-		cfg.Server.Listen = ":18300"
+		cfg.Server.Listen = "127.0.0.1:18300"
 	}
 	if cfg.Server.DataDir == "" {
 		cfg.Server.DataDir = "data"
 	}
 	if cfg.Server.TunnelBind == "" {
-		cfg.Server.TunnelBind = "0.0.0.0"
+		cfg.Server.TunnelBind = "127.0.0.1"
 	}
+	cfg.Server.TunnelScheme = strings.ToLower(strings.TrimSpace(cfg.Server.TunnelScheme))
 	if cfg.Server.TunnelPortStart <= 0 {
 		cfg.Server.TunnelPortStart = 19001
 	}
@@ -206,10 +220,18 @@ func normalize(cfg *Config) {
 		cfg.Agent.HubPort = 18318
 	}
 	if cfg.Agent.ProxyBind == "" {
-		cfg.Agent.ProxyBind = "0.0.0.0"
+		cfg.Agent.ProxyBind = "127.0.0.1"
 	}
+	cfg.Agent.ProxyScheme = strings.ToLower(strings.TrimSpace(cfg.Agent.ProxyScheme))
 	if cfg.Agent.ProxyPort < 0 {
 		cfg.Agent.ProxyPort = 18319
+	}
+	if cfg.Agent.AccessMode == "" {
+		if cfg.Agent.TunnelEnabled {
+			cfg.Agent.AccessMode = "tunnel"
+		} else {
+			cfg.Agent.AccessMode = "lan_proxy"
+		}
 	}
 	if cfg.Agent.Name == "" {
 		if h, err := os.Hostname(); err == nil && h != "" {
@@ -217,6 +239,24 @@ func normalize(cfg *Config) {
 		} else {
 			cfg.Agent.Name = "agyhub-node"
 		}
+	}
+}
+
+// IsPlaceholderSecret reports whether s is a well-known insecure example/placeholder
+// string that must never be used in real deployments.
+func IsPlaceholderSecret(s string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(s))
+	switch trimmed {
+	case "change-me-secret-token",
+		"change-me-strong-ui-password",
+		"changeme",
+		"change-me",
+		"your-token",
+		"your-password",
+		"replace-me":
+		return true
+	default:
+		return false
 	}
 }
 

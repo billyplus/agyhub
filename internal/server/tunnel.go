@@ -18,11 +18,12 @@ import (
 
 // TunnelConfig configures the Server's per-node yamux reverse tunnel gateway.
 type TunnelConfig struct {
-	Enabled    bool
-	Bind       string
-	PortStart  int
-	PortEnd    int
-	PublicHost string
+	Enabled      bool
+	Bind         string
+	PortStart    int
+	PortEnd      int
+	PublicHost   string
+	PublicScheme string
 }
 
 type nodeTunnel struct {
@@ -47,7 +48,7 @@ type TunnelManager struct {
 // NewTunnelManager creates a TunnelManager with the given port range and state callback.
 func NewTunnelManager(cfg TunnelConfig, onStateChange func(nodeID string, tunnelPort int, connected bool)) *TunnelManager {
 	if cfg.Bind == "" {
-		cfg.Bind = "0.0.0.0"
+		cfg.Bind = "127.0.0.1"
 	}
 	if cfg.PortStart < 0 {
 		cfg.PortStart = 19001
@@ -74,6 +75,14 @@ func (m *TunnelManager) PublicHost() string {
 		return ""
 	}
 	return m.cfg.PublicHost
+}
+
+// PublicScheme returns the configured tunnel URL scheme ("http" or "https"), if any.
+func (m *TunnelManager) PublicScheme() string {
+	if m == nil {
+		return ""
+	}
+	return m.cfg.PublicScheme
 }
 
 // InitFromNodes restores previously assigned tunnel ports and starts listeners for known nodes.

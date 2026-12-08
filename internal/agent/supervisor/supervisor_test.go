@@ -3,6 +3,7 @@ package supervisor
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -316,5 +317,37 @@ func TestRealAgyHubOptIn(t *testing.T) {
 	}
 	if err := sup.Stop(ctx); err != nil {
 		t.Fatalf("Stop failed: %v", err)
+	}
+}
+
+func TestReadStreamChunkedTokenRedaction(t *testing.T) {
+	sup := New(Options{})
+	sup.runID = 1
+	pr, pw := io.Pipe()
+
+	done := make(chan struct{})
+	go func() {
+		sup.readStream(1, "stdout", pr)
+		close(done)
+	}()
+
+	// Write the prefix and first half of the #t= token, then wait past the 50ms timer
+	// to verify readStream holds incomplete #t= tokens rather than flushing partial hex.
+	_, _ = io.WriteString(pw, "  ➜  Open in your browser:  http://localhost:18318/#t=deadbeef")
+	time.Sleep(90 * time.Millisecond)
+	_, _ = io.WriteString(pw, "cafebabe1234567890abcdef\n")
+	_ = pw.Close()
+
+	<-done
+
+	snap := sup.Snapshot()
+	const fullToken = "deadbeefcafebabe1234567890abcdef"
+	if snap.HubToken != fullToken {
+		t.Fatalf("expected full chunked HubToken %q, got %q", fullToken, snap.HubToken)
+	}
+	for _, entry := range sup.Logs(10) {
+		if strings.Contains(entry.Line, "deadbeef") || strings.Contains(entry.Line, "cafebabe") {
+			t.Fatalf("partial hub token leaked into logs: %s", entry.Line)
+		}
 	}
 }

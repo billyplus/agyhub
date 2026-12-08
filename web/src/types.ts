@@ -88,7 +88,6 @@ export type DesktopMode = 'local' | 'remote'
 export interface HubWindowInfo {
   nodeId: string
   title: string
-  url: string
 }
 
 export interface DesktopState {
@@ -101,7 +100,7 @@ export interface DesktopState {
   localWithAgent: boolean
   localDataDir: string
   localAgentToken?: string
-  localPassword?: string
+  hasLocalPassword?: boolean
   openHubInApp: boolean
   minimizeToTray: boolean
   runtimeError?: string
@@ -116,6 +115,7 @@ export interface DesktopConfigPayload {
   localDataDir: string
   localAgentToken?: string
   localPassword?: string
+  clearLocalPassword?: boolean
   openHubInApp: boolean
   minimizeToTray: boolean
 }

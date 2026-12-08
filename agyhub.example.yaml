@@ -1,27 +1,42 @@
-# Example AgyHub configuration file (save as agyhub.yaml)
+# AgyHub configuration example (save as agyhub.yaml, chmod 600)
+#
+# SECURE-BY-DEFAULT CONFIGURATION:
+# - Control plane (server.listen), tunnel gateway (server.tunnel_bind), and agent proxy
+#   (agent.proxy_bind) bind to 127.0.0.1 by default so plaintext ports are never
+#   accidentally exposed on public network interfaces.
+# - Leave agent_token / password empty to auto-generate strong random secrets on startup,
+#   or replace them with your own high-entropy secrets (placeholder values are rejected).
+# - Proxy access enforces a single-use ticket exchange (/_agyhub/auth?ticket=...) before
+#   forwarding any HTTP/WebSocket traffic. Direct unauthenticated proxy access is disabled.
+# - For public/remote deployment, terminate HTTPS/WSS in front of 127.0.0.1:18300 and
+#   127.0.0.1:<tunnel_port> using Nginx / Caddy / Tailscale Serve, and connect agents via wss://.
+
 server:
-  listen: ":18300"
-  agent_token: "change-me-secret-token"
-  # password: "optional-web-ui-password"
+  listen: "127.0.0.1:18300"
+  agent_token: "" # Leave empty to auto-generate a random 32-char hex token on startup
+  password: "" # Leave empty to auto-generate a random UI password on startup (recommended: set a persistent strong password)
+  allow_insecure_no_auth: false # Keep false; UI authentication is enforced by default
   data_dir: "data"
   with_agent: false
   tunnel_enabled: true
-  tunnel_bind: "0.0.0.0"
-  # tunnel_host: "" # optional public host/IP advertised for tunnel URLs
+  tunnel_bind: "127.0.0.1" # Place behind a TLS reverse proxy or Tailscale/VPN if accessed remotely
+  # tunnel_host: "" # Optional public/Tailscale hostname advertised for tunnel URLs
+  # tunnel_scheme: "" # "https" or "http"; when empty, automatically uses "https" if UI request is HTTPS
   tunnel_port_start: 19001
   tunnel_port_end: 19999
 
 agent:
-  server_url: "ws://192.168.1.10:18300/ws/agent"
-  token: "change-me-secret-token"
+  server_url: "ws://127.0.0.1:18300/ws/agent" # Use wss://your-domain.example.com/ws/agent for remote/public servers
+  token: "" # REQUIRED for remote agents: set to match server.agent_token (or use AGYHUB_TOKEN env var)
   name: "my-workstation"
-  # agy_path: "" # optional custom path to agy binary
-  # work_dir: "" # optional working directory for agy --hub
+  # agy_path: "" # Optional custom path to agy binary
+  # work_dir: "" # Optional working directory for agy --hub
   hub_port: 18318
-  proxy_bind: "0.0.0.0"
+  proxy_bind: "127.0.0.1" # Loopback only by default; zero inbound ports exposed in tunnel mode
   proxy_port: 18319
-  # proxy_host: "" # optional explicit LAN/Tailscale IP or hostname
-  # access_mode: "lan_proxy" # or "tunnel" (yamux reverse tunnel via server)
+  # proxy_host: "" # Optional explicit Tailscale/LAN IP or hostname (only used in lan_proxy mode)
+  # proxy_scheme: "http" # Optional "https" if fronted by a local TLS reverse proxy in lan_proxy mode
+  access_mode: "tunnel" # Secure default: "tunnel" (outbound yamux tunnel, no node inbound port needed)
   tunnel_enabled: true
   auto_start: false
   auto_restart: true

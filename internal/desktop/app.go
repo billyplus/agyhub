@@ -1,6 +1,8 @@
 package desktop
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io/fs"
 	"log"
@@ -13,10 +15,15 @@ import (
 )
 
 type hubWindowEntry struct {
-	nodeID string
-	title  string
-	url    string
-	win    *application.WebviewWindow
+	nodeID  string
+	title   string
+	urlHash string
+	win     *application.WebviewWindow
+}
+
+func hashTargetURL(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
 }
 
 // RunApp launches the Wails v3 AgyHub Desktop application (main console window,
@@ -52,7 +59,6 @@ func RunApp(baseDir string, uiFS fs.FS) error {
 			out = append(out, HubWindowInfo{
 				NodeID: entry.nodeID,
 				Title:  entry.title,
-				URL:    entry.url,
 			})
 		}
 		return out
@@ -113,10 +119,12 @@ func RunApp(baseDir string, uiFS fs.FS) error {
 		}
 		title := fmt.Sprintf("AgyHub Hub · %s", nodeName)
 
+		targetHash := hashTargetURL(targetURL)
+
 		winMu.Lock()
 		if existing, ok := hubWindows[nodeID]; ok && existing.win != nil {
-			if existing.url != targetURL {
-				existing.url = targetURL
+			if existing.urlHash != targetHash {
+				existing.urlHash = targetHash
 				existing.win.SetURL(targetURL)
 			}
 			if existing.title != title {
@@ -147,10 +155,10 @@ func RunApp(baseDir string, uiFS fs.FS) error {
 
 		winMu.Lock()
 		hubWindows[nodeID] = &hubWindowEntry{
-			nodeID: nodeID,
-			title:  title,
-			url:    targetURL,
-			win:    win,
+			nodeID:  nodeID,
+			title:   title,
+			urlHash: targetHash,
+			win:     win,
 		}
 		winMu.Unlock()
 

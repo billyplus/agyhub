@@ -462,6 +462,7 @@ func (s *Supervisor) readStream(runID uint64, stream string, r io.Reader) {
 	}()
 
 	var pending string
+	var holdStart time.Time
 	timer := time.NewTimer(50 * time.Millisecond)
 	if !timer.Stop() {
 		select {
@@ -499,6 +500,7 @@ func (s *Supervisor) readStream(runID uint64, stream string, r io.Reader) {
 		}
 		s.processLine(runID, stream, pending)
 		pending = ""
+		holdStart = time.Time{}
 	}
 
 	for {
@@ -518,39 +520,52 @@ func (s *Supervisor) readStream(runID uint64, stream string, r io.Reader) {
 				line := pending[:idx]
 				pending = pending[idx+1:]
 				s.processLine(runID, stream, line)
+				holdStart = time.Time{}
 			}
 			if pending != "" {
+				if holdStart.IsZero() {
+					holdStart = time.Now()
+				}
 				resetTimer()
 			} else {
+				holdStart = time.Time{}
 				stopTimer()
 			}
 
 		case <-timer.C:
 			timerActive = false
+			if hasIncompleteTokenTail(pending) && !holdStart.IsZero() && time.Since(holdStart) < 500*time.Millisecond {
+				resetTimer()
+				continue
+			}
 			flushPending()
 		}
 	}
 }
 
+func hasIncompleteTokenTail(s string) bool {
+	idx := strings.LastIndex(s, "#t=")
+	if idx < 0 {
+		return false
+	}
+	tail := s[idx+3:]
+	for i := 0; i < len(tail); i++ {
+		c := tail[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Supervisor) processLine(runID uint64, stream, raw string) {
-	sanitized := SanitizeLine(raw)
-	if strings.TrimSpace(sanitized) == "" {
-		return
-	}
-	entry := s.ring.Append(stream, sanitized)
-	if s.onLog != nil {
-		s.onLog(entry)
-	}
+	var parsed ParsedOutput
+	var knownToken string
+	if runID != 0 {
+		parsed = ParseLine(raw)
+		clean := StripANSI(raw)
+		isRunningBanner := strings.Contains(strings.ToLower(clean), "antigravity server is running")
 
-	if runID == 0 {
-		return
-	}
-
-	parsed := ParseLine(raw)
-	clean := StripANSI(raw)
-	isRunningBanner := strings.Contains(strings.ToLower(clean), "antigravity server is running")
-
-	if parsed.ServerVersion != "" || parsed.CLIVersion != "" || parsed.HubToken != "" || isRunningBanner {
 		var changed bool
 		var snap StateSnapshot
 		s.mu.Lock()
@@ -578,10 +593,30 @@ func (s *Supervisor) processLine(runID uint64, stream, raw string) {
 				snap = s.snapshotLocked()
 			}
 		}
+		knownToken = s.hubToken
 		s.mu.Unlock()
 		if changed {
 			s.notifyState(snap)
 		}
+	} else {
+		s.mu.RLock()
+		knownToken = s.hubToken
+		s.mu.RUnlock()
+	}
+
+	sanitized := SanitizeLine(raw)
+	if len(parsed.HubToken) >= 8 {
+		sanitized = strings.ReplaceAll(sanitized, parsed.HubToken, "********")
+	}
+	if len(knownToken) >= 8 {
+		sanitized = strings.ReplaceAll(sanitized, knownToken, "********")
+	}
+	if strings.TrimSpace(sanitized) == "" {
+		return
+	}
+	entry := s.ring.Append(stream, sanitized)
+	if s.onLog != nil {
+		s.onLog(entry)
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/url"
 	"path"
 	"strconv"
 	"strings"
@@ -32,8 +33,11 @@ type ServerInfo struct {
 // and the embedded React Web UI (with SPA history fallback).
 func NewHandler(hub *Hub, auth *AuthManager, info ServerInfo, uiFS fs.FS) http.Handler {
 	mux := http.NewServeMux()
-	upgrader := websocket.Upgrader{
+	agentUpgrader := websocket.Upgrader{
 		CheckOrigin: func(r *http.Request) bool { return true },
+	}
+	uiUpgrader := websocket.Upgrader{
+		CheckOrigin: isAllowedUIWSOrigin,
 	}
 
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
@@ -51,6 +55,22 @@ func NewHandler(hub *Hub, auth *AuthManager, info ServerInfo, uiFS fs.FS) http.H
 	})
 
 	mux.HandleFunc("POST /api/auth/login", func(w http.ResponseWriter, r *http.Request) {
+		ip := clientIP(r)
+		if allowed, retryAfter := auth.CheckLoginAllowed(ip); !allowed {
+			secs := int(retryAfter.Seconds()) + 1
+			if secs < 1 {
+				secs = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			hub.RecordAudit(AuditLogEntry{
+				Actor:  ip,
+				Action: "auth.login",
+				OK:     false,
+				Detail: "rate limited",
+			})
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many failed login attempts, please try again later"})
+			return
+		}
 		var body struct {
 			Password string `json:"password"`
 		}
@@ -59,8 +79,9 @@ func NewHandler(hub *Hub, auth *AuthManager, info ServerInfo, uiFS fs.FS) http.H
 			return
 		}
 		if !auth.VerifyPassword(body.Password) {
+			auth.RecordLoginFailure(ip)
 			hub.RecordAudit(AuditLogEntry{
-				Actor:  clientIP(r),
+				Actor:  ip,
 				Action: "auth.login",
 				OK:     false,
 				Detail: "invalid password",
@@ -68,9 +89,10 @@ func NewHandler(hub *Hub, auth *AuthManager, info ServerInfo, uiFS fs.FS) http.H
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid password"})
 			return
 		}
+		auth.ResetLoginAttempts(ip)
 		auth.IssueSessionCookie(w, r)
 		hub.RecordAudit(AuditLogEntry{
-			Actor:  clientIP(r),
+			Actor:  ip,
 			Action: "auth.login",
 			OK:     true,
 		})
@@ -134,10 +156,25 @@ func NewHandler(hub *Hub, auth *AuthManager, info ServerInfo, uiFS fs.FS) http.H
 	mux.HandleFunc("POST /api/nodes/{id}/restart", auth.RequireUIAuth(handleNodeAction(hub, protocol.ActionRestart, 30*time.Second)))
 	mux.HandleFunc("POST /api/nodes/{id}/update", auth.RequireUIAuth(handleNodeAction(hub, protocol.ActionUpdate, 5*time.Minute)))
 
-	mux.HandleFunc("GET /api/nodes/{id}/open-url", auth.RequireUIAuth(func(w http.ResponseWriter, r *http.Request) {
+	openURLHandler := auth.RequireUIAuth(func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
-		openURL, err := hub.GetOpenURL(id, r.Host, r.URL.Query().Get("mode"))
+		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+		w.Header().Set("Pragma", "no-cache")
+		w.Header().Set("Expires", "0")
+
+		reqScheme := "http"
+		if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+			reqScheme = "https"
+		}
+		openURL, err := hub.GetOpenURL(r.Context(), id, r.Host, reqScheme, r.URL.Query().Get("mode"))
 		if err != nil {
+			hub.RecordAudit(AuditLogEntry{
+				Actor:  "ui:" + clientIP(r),
+				Action: "node.open_url",
+				NodeID: id,
+				OK:     false,
+				Detail: err.Error(),
+			})
 			status := http.StatusBadRequest
 			if errors.Is(err, ErrNodeNotFound) {
 				status = http.StatusNotFound
@@ -147,8 +184,21 @@ func NewHandler(hub *Hub, auth *AuthManager, info ServerInfo, uiFS fs.FS) http.H
 			writeJSON(w, status, map[string]any{"error": err.Error()})
 			return
 		}
+		var nodeName string
+		if n, ok := hub.GetNode(id); ok {
+			nodeName = n.Name
+		}
+		hub.RecordAudit(AuditLogEntry{
+			Actor:    "ui:" + clientIP(r),
+			Action:   "node.open_url",
+			NodeID:   id,
+			NodeName: nodeName,
+			OK:       true,
+		})
 		writeJSON(w, http.StatusOK, map[string]any{"url": openURL})
-	}))
+	})
+	mux.HandleFunc("GET /api/nodes/{id}/open-url", openURLHandler)
+	mux.HandleFunc("POST /api/nodes/{id}/open-url", openURLHandler)
 
 	mux.HandleFunc("GET /api/nodes/{id}/logs", auth.RequireUIAuth(func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
@@ -253,7 +303,7 @@ func NewHandler(hub *Hub, auth *AuthManager, info ServerInfo, uiFS fs.FS) http.H
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid agent token"})
 			return
 		}
-		hub.ServeAgentWS(w, r, upgrader)
+		hub.ServeAgentWS(w, r, agentUpgrader)
 	})
 
 	mux.HandleFunc("/ws/tunnel", func(w http.ResponseWriter, r *http.Request) {
@@ -262,7 +312,7 @@ func NewHandler(hub *Hub, auth *AuthManager, info ServerInfo, uiFS fs.FS) http.H
 			return
 		}
 		nodeID := strings.TrimSpace(r.URL.Query().Get("nodeId"))
-		hub.ServeAgentTunnel(w, r, upgrader, nodeID)
+		hub.ServeAgentTunnel(w, r, agentUpgrader, nodeID)
 	})
 
 	mux.HandleFunc("/ws/ui", func(w http.ResponseWriter, r *http.Request) {
@@ -270,14 +320,14 @@ func NewHandler(hub *Hub, auth *AuthManager, info ServerInfo, uiFS fs.FS) http.H
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "authentication required"})
 			return
 		}
-		hub.ServeUIWS(w, r, upgrader)
+		hub.ServeUIWS(w, r, uiUpgrader)
 	})
 
 	if uiFS != nil {
 		mux.Handle("/", spaHandler(uiFS))
 	}
 
-	return mux
+	return securityHeadersMiddleware(mux)
 }
 
 func handleNodeAction(hub *Hub, action string, timeout time.Duration) http.HandlerFunc {
@@ -375,4 +425,45 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func securityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("X-Frame-Options", "DENY")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isAllowedUIWSOrigin(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	if strings.EqualFold(origin, "null") {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if strings.EqualFold(u.Host, r.Host) {
+		return true
+	}
+	if isLoopbackRemoteAddr(r.RemoteAddr) {
+		if fwdHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); fwdHost != "" && strings.EqualFold(u.Host, fwdHost) {
+			return true
+		}
+	}
+	return false
+}
+
+func isLoopbackRemoteAddr(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
 }

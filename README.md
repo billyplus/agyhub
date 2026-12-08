@@ -4,6 +4,20 @@ English | [简体中文](./README_CN.md)
 
 **AgyHub** is a multi-host management and aggregation platform for **Antigravity CLI (`agy --hub`)**. It provides a unified control plane to manage `agy` nodes across Windows, Linux, and macOS—covering process lifecycle supervision, live log streaming, status aggregation, and one-click access via LAN reverse proxy or reverse tunnels.
 
+> [!IMPORTANT]
+> **Secure-by-Default & Public Internet Deployment Guide**
+>
+> AgyHub ships with **secure-by-default** settings so copying or running the default configuration never exposes unauthenticated plaintext services:
+> - **Loopback-only bindings by default**: `server.listen` (`127.0.0.1:18300`), `server.tunnel_bind` (`127.0.0.1`), and `agent.proxy_bind` (`127.0.0.1`) all bind to loopback by default.
+> - **Outbound reverse tunnel by default (`access_mode: tunnel`)**: Managed nodes require zero inbound ports by default.
+> - **Always-on authentication**: Omitting `--password` or `--agent-token` auto-generates strong random credentials at startup (known placeholder strings are rejected), and `/api/auth/login` enforces per-IP failure rate limiting.
+> - **Mandatory one-time ticket verification on reverse proxy**: Both `tunnel` and `lan_proxy` require exchanging a single-use ticket (`/_agyhub/auth?ticket=...`) for a short-lived `HttpOnly` session cookie before forwarding any HTTP/WebSocket traffic. Direct unauthenticated proxy/script access is disabled.
+>
+> **Public Internet Requirements:**
+> 1. Always terminate **HTTPS / WSS** via Nginx, Caddy, or Tailscale Serve in front of `127.0.0.1:18300` and `127.0.0.1:<tunnel_port>`. Never expose plaintext HTTP/WS ports directly to the public Internet.
+> 2. Connect remote agents over `wss://` and pass secrets via `AGYHUB_TOKEN` or a `0600`-permission YAML file.
+> 3. When accessed over HTTPS (`X-Forwarded-Proto: https` or `--tunnel-scheme https`), `open-url` automatically issues `https://` URLs and `Secure` cookies.
+
 ## Key Features
 
 - **Single Core, Multiple Form Factors**: Built from one pure-Go backend core and one React Web UI:

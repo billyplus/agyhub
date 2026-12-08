@@ -2,43 +2,105 @@ package proxy
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
-// LANProxy exposes a local agy --hub (bound to 127.0.0.1:<hubPort>) over a LAN-reachable
-// bind address, rewriting Host and Origin headers so WebSocket and SPA requests succeed.
+const (
+	// ProxyAuthPath is the one-time ticket verification endpoint on the reverse proxy.
+	ProxyAuthPath = "/_agyhub/auth"
+
+	proxySessionCookieName = "agyhub_proxy_session"
+	proxyTicketTTL         = 60 * time.Second
+	proxySessionTTL        = 4 * time.Hour
+	maxPendingProxyTickets = 256
+)
+
+// LANProxy exposes a local agy --hub (bound to 127.0.0.1:<hubPort>) over HTTP/WebSocket
+// reverse proxy, rewriting Host and Origin headers and requiring a one-time ticket
+// exchange before forwarding any traffic.
 type LANProxy struct {
-	mu      sync.Mutex
-	bind    string
-	port    int
-	hubPort atomic.Int64
-	srv     *http.Server
-	ln      net.Listener
+	mu       sync.Mutex
+	bind     string
+	port     int
+	hubPort  atomic.Int64
+	srv      *http.Server
+	ln       net.Listener
+	secret   []byte
+	ticketMu sync.Mutex
+	tickets  map[string]time.Time
 }
 
 // New creates a LANProxy configured to listen on bind:port and forward to 127.0.0.1:hubPort.
 func New(bind string, port, hubPort int) *LANProxy {
 	if bind == "" {
-		bind = "0.0.0.0"
+		bind = "127.0.0.1"
 	}
 	if hubPort <= 0 {
 		hubPort = 18318
 	}
+	secret := make([]byte, 32)
+	if _, err := rand.Read(secret); err != nil {
+		sum := sha256.Sum256([]byte(fmt.Sprintf("agyhub-proxy-%d-%d", time.Now().UnixNano(), hubPort)))
+		secret = sum[:]
+	}
 	p := &LANProxy{
-		bind: bind,
-		port: port,
+		bind:    bind,
+		port:    port,
+		secret:  secret,
+		tickets: make(map[string]time.Time),
 	}
 	p.hubPort.Store(int64(hubPort))
 	return p
+}
+
+// IssueTicket generates a single-use short-lived ticket for authenticating a browser session
+// via ProxyAuthPath before any HTTP or WebSocket traffic is forwarded upstream.
+func (p *LANProxy) IssueTicket() (string, error) {
+	buf := make([]byte, 24)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	ticket := hex.EncodeToString(buf)
+	now := time.Now()
+
+	p.ticketMu.Lock()
+	for k, exp := range p.tickets {
+		if now.After(exp) {
+			delete(p.tickets, k)
+		}
+	}
+	if len(p.tickets) >= maxPendingProxyTickets {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, exp := range p.tickets {
+			if oldestKey == "" || exp.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = exp
+			}
+		}
+		if oldestKey != "" {
+			delete(p.tickets, oldestKey)
+		}
+	}
+	p.tickets[ticket] = now.Add(proxyTicketTTL)
+	p.ticketMu.Unlock()
+
+	return ticket, nil
 }
 
 // SetHubPort updates the upstream local agy --hub port dynamically.
@@ -103,11 +165,170 @@ func (p *LANProxy) newReverseProxy() *httputil.ReverseProxy {
 	}
 }
 
+func (p *LANProxy) handler() http.Handler {
+	rp := p.newReverseProxy()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isAllowedProxyOrigin(r) {
+			http.Error(w, "cross-origin request blocked by AgyHub proxy", http.StatusForbidden)
+			return
+		}
+		if r.URL.Path == ProxyAuthPath {
+			p.handleAuth(w, r)
+			return
+		}
+		if !p.isAuthenticated(r) {
+			w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+			w.Header().Set("Pragma", "no-cache")
+			http.Error(w, "AgyHub proxy: authentication required. Open this node from the AgyHub console.", http.StatusUnauthorized)
+			return
+		}
+		stripProxySessionCookie(r)
+		rp.ServeHTTP(w, r)
+	})
+}
+
+func (p *LANProxy) handleAuth(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	ticket := strings.TrimSpace(r.URL.Query().Get("ticket"))
+	if !p.consumeTicket(ticket) {
+		http.Error(w, "AgyHub proxy: invalid or expired one-time ticket.", http.StatusUnauthorized)
+		return
+	}
+	p.issueSessionCookie(w, r)
+	http.Redirect(w, r, "/", http.StatusFound)
+}
+
+func (p *LANProxy) consumeTicket(ticket string) bool {
+	if ticket == "" {
+		return false
+	}
+	now := time.Now()
+	p.ticketMu.Lock()
+	exp, ok := p.tickets[ticket]
+	if ok {
+		delete(p.tickets, ticket)
+	}
+	p.ticketMu.Unlock()
+	return ok && !now.After(exp)
+}
+
+func (p *LANProxy) issueSessionCookie(w http.ResponseWriter, r *http.Request) {
+	exp := time.Now().Add(proxySessionTTL).Unix()
+	nonceBytes := make([]byte, 8)
+	_, _ = rand.Read(nonceBytes)
+	payload := strconv.FormatInt(exp, 10) + "." + hex.EncodeToString(nonceBytes)
+	sig := p.sign(payload)
+	val := base64.RawURLEncoding.EncodeToString([]byte(payload + "." + sig))
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     proxySessionCookieName,
+		Value:    val,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https"),
+		MaxAge:   int(proxySessionTTL.Seconds()),
+	})
+}
+
+func (p *LANProxy) isAuthenticated(r *http.Request) bool {
+	cookie, err := r.Cookie(proxySessionCookieName)
+	if err != nil || cookie.Value == "" {
+		return false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(cookie.Value)
+	if err != nil {
+		return false
+	}
+	parts := strings.Split(string(raw), ".")
+	if len(parts) != 3 {
+		return false
+	}
+	expUnix, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || time.Now().Unix() > expUnix {
+		return false
+	}
+	payload := parts[0] + "." + parts[1]
+	expected := p.sign(payload)
+	return hmac.Equal([]byte(parts[2]), []byte(expected))
+}
+
+func (p *LANProxy) sign(payload string) string {
+	mac := hmac.New(sha256.New, p.secret)
+	_, _ = mac.Write([]byte(payload))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func stripProxySessionCookie(r *http.Request) {
+	cookies := r.Cookies()
+	if len(cookies) == 0 {
+		return
+	}
+	kept := make([]string, 0, len(cookies))
+	removed := false
+	for _, c := range cookies {
+		if c.Name == proxySessionCookieName {
+			removed = true
+			continue
+		}
+		kept = append(kept, c.Name+"="+c.Value)
+	}
+	if !removed {
+		return
+	}
+	if len(kept) == 0 {
+		r.Header.Del("Cookie")
+		return
+	}
+	r.Header.Set("Cookie", strings.Join(kept, "; "))
+}
+
+func isAllowedProxyOrigin(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	if strings.EqualFold(origin, "null") {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if strings.EqualFold(u.Host, r.Host) {
+		return true
+	}
+	if isLoopbackRemoteAddr(r.RemoteAddr) {
+		if fwdHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); fwdHost != "" && strings.EqualFold(u.Host, fwdHost) {
+			return true
+		}
+	}
+	return false
+}
+
+func isLoopbackRemoteAddr(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
 // ServeListener serves HTTP and WebSocket reverse-proxy traffic over an arbitrary
 // net.Listener (such as a yamux.Session) until ln closes or ctx is cancelled.
 func (p *LANProxy) ServeListener(ctx context.Context, ln net.Listener) error {
 	srv := &http.Server{
-		Handler:           p.newReverseProxy(),
+		Handler:           p.handler(),
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
@@ -137,7 +358,7 @@ func (p *LANProxy) startLocked() error {
 	}
 
 	srv := &http.Server{
-		Handler:           p.newReverseProxy(),
+		Handler:           p.handler(),
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 
