@@ -34,20 +34,24 @@ type HubWindowInfo struct {
 // DesktopState is exposed to the Web UI via /_desktop/state so the same React
 // frontend seamlessly gains desktop mode controls when hosted inside AgyHub Desktop.
 type DesktopState struct {
-	IsDesktop        bool            `json:"isDesktop"`
-	Mode             Mode            `json:"mode"`
-	RemoteURL        string          `json:"remoteUrl"`
-	LocalListen      string          `json:"localListen"`
-	LocalActualPort  string          `json:"localActualPort,omitempty"`
-	LocalAgentWSURL  string          `json:"localAgentWsUrl,omitempty"`
-	LocalWithAgent   bool            `json:"localWithAgent"`
-	LocalDataDir     string          `json:"localDataDir"`
-	LocalAgentToken  string          `json:"localAgentToken,omitempty"`
-	HasLocalPassword bool            `json:"hasLocalPassword"`
-	OpenHubInApp     bool            `json:"openHubInApp"`
-	MinimizeToTray   bool            `json:"minimizeToTray"`
-	RuntimeError     string          `json:"runtimeError,omitempty"`
-	OpenWindows      []HubWindowInfo `json:"openWindows,omitempty"`
+	IsDesktop           bool            `json:"isDesktop"`
+	Mode                Mode            `json:"mode"`
+	RemoteURL           string          `json:"remoteUrl"`
+	RemoteWithAgent     bool            `json:"remoteWithAgent"`
+	HasRemoteAgentToken bool            `json:"hasRemoteAgentToken"`
+	RemoteAgentStatus   string          `json:"remoteAgentStatus,omitempty"`
+	RemoteAgentError    string          `json:"remoteAgentError,omitempty"`
+	LocalListen         string          `json:"localListen"`
+	LocalActualPort     string          `json:"localActualPort,omitempty"`
+	LocalAgentWSURL     string          `json:"localAgentWsUrl,omitempty"`
+	LocalWithAgent      bool            `json:"localWithAgent"`
+	LocalDataDir        string          `json:"localDataDir"`
+	LocalAgentToken     string          `json:"localAgentToken,omitempty"`
+	HasLocalPassword    bool            `json:"hasLocalPassword"`
+	OpenHubInApp        bool            `json:"openHubInApp"`
+	MinimizeToTray      bool            `json:"minimizeToTray"`
+	RuntimeError        string          `json:"runtimeError,omitempty"`
+	OpenWindows         []HubWindowInfo `json:"openWindows,omitempty"`
 }
 
 // Hooks connects Manager runtime events to the Wails v3 application shell.
@@ -70,6 +74,8 @@ type Manager struct {
 	bridgeSrv *http.Server
 	bridgeURL string
 
+	agentProxyPort int
+
 	mu    sync.RWMutex
 	cfg   Config
 	hooks Hooks
@@ -86,10 +92,20 @@ type Manager struct {
 	localPort     string
 	localAgentURL string
 
-	remoteTarget *url.URL
-	remoteProxy  *httputil.ReverseProxy
-	remoteJar    *cookiejar.Jar
-	remoteNodes  []protocol.NodeInfo
+	remoteTarget       *url.URL
+	remoteProxy        *httputil.ReverseProxy
+	remoteJar          *cookiejar.Jar
+	remoteNodes        []protocol.NodeInfo
+	remoteCtx          context.Context
+	remoteWakePoll     chan struct{}
+	remoteAgentCancel  context.CancelFunc
+	remoteAgentDone    chan struct{}
+	remoteAgentStarted bool
+	remoteAgentToken   string
+	remoteAgentTunnel  bool
+	remoteAgentStatus  string
+	remoteAgentError   string
+	remoteInfoSynced   bool
 }
 
 // NewManager initializes the Desktop Manager and starts its loopback bridge server.
@@ -105,11 +121,12 @@ func NewManager(baseDir string, uiFS fs.FS) (*Manager, error) {
 	}
 
 	m := &Manager{
-		cfgPath:   cfgPath,
-		uiFS:      uiFS,
-		bridgeLn:  ln,
-		bridgeURL: fmt.Sprintf("http://%s", ln.Addr().String()),
-		cfg:       cfg,
+		cfgPath:        cfgPath,
+		uiFS:           uiFS,
+		bridgeLn:       ln,
+		bridgeURL:      fmt.Sprintf("http://%s", ln.Addr().String()),
+		agentProxyPort: -1,
+		cfg:            cfg,
 	}
 
 	bridgeHost := ln.Addr().String()
@@ -161,6 +178,8 @@ func (m *Manager) State() DesktopState {
 	wsURL := m.localAgentURL
 	rtErr := m.runtimeError
 	hooks := m.hooks
+	remoteAgentStatus := m.remoteAgentStatus
+	remoteAgentError := m.remoteAgentError
 	m.mu.RUnlock()
 
 	var wins []HubWindowInfo
@@ -171,23 +190,29 @@ func (m *Manager) State() DesktopState {
 	agentToken := ""
 	if cfg.Mode == ModeLocal {
 		agentToken = cfg.LocalAgentToken
+		remoteAgentStatus = ""
+		remoteAgentError = ""
 	}
 
 	return DesktopState{
-		IsDesktop:        true,
-		Mode:             cfg.Mode,
-		RemoteURL:        cfg.RemoteURL,
-		LocalListen:      cfg.LocalListen,
-		LocalActualPort:  port,
-		LocalAgentWSURL:  wsURL,
-		LocalWithAgent:   cfg.LocalWithAgent,
-		LocalDataDir:     cfg.LocalDataDir,
-		LocalAgentToken:  agentToken,
-		HasLocalPassword: cfg.LocalPassword != "",
-		OpenHubInApp:     cfg.OpenHubInApp,
-		MinimizeToTray:   cfg.MinimizeToTray,
-		RuntimeError:     rtErr,
-		OpenWindows:      wins,
+		IsDesktop:           true,
+		Mode:                cfg.Mode,
+		RemoteURL:           cfg.RemoteURL,
+		RemoteWithAgent:     cfg.RemoteWithAgent,
+		HasRemoteAgentToken: cfg.RemoteAgentToken != "",
+		RemoteAgentStatus:   remoteAgentStatus,
+		RemoteAgentError:    remoteAgentError,
+		LocalListen:         cfg.LocalListen,
+		LocalActualPort:     port,
+		LocalAgentWSURL:     wsURL,
+		LocalWithAgent:      cfg.LocalWithAgent,
+		LocalDataDir:        cfg.LocalDataDir,
+		LocalAgentToken:     agentToken,
+		HasLocalPassword:    cfg.LocalPassword != "",
+		OpenHubInApp:        cfg.OpenHubInApp,
+		MinimizeToTray:      cfg.MinimizeToTray,
+		RuntimeError:        rtErr,
+		OpenWindows:         wins,
 	}
 }
 
@@ -297,7 +322,10 @@ func (m *Manager) ApplyConfig(next Config) (DesktopState, error) {
 			prev.LocalDataDir != next.LocalDataDir ||
 			prev.LocalAgentToken != next.LocalAgentToken ||
 			prev.LocalPassword != next.LocalPassword)) ||
-		(next.Mode == ModeRemote && prev.RemoteURL != next.RemoteURL)
+		(next.Mode == ModeRemote && (prev.RemoteURL != next.RemoteURL ||
+			prev.RemoteWithAgent != next.RemoteWithAgent ||
+			prev.RemoteAgentToken != next.RemoteAgentToken ||
+			prev.LocalDataDir != next.LocalDataDir))
 
 	if needRestart {
 		m.stopRuntimeLocked()
@@ -332,6 +360,16 @@ func (m *Manager) startRuntimeLocked() {
 	m.localPort = ""
 	m.localAgentURL = ""
 	m.remoteNodes = nil
+	m.remoteCtx = ctx
+	m.remoteWakePoll = nil
+	m.remoteAgentCancel = nil
+	m.remoteAgentDone = nil
+	m.remoteAgentStarted = false
+	m.remoteAgentToken = ""
+	m.remoteAgentTunnel = false
+	m.remoteAgentStatus = ""
+	m.remoteAgentError = ""
+	m.remoteInfoSynced = false
 
 	if m.cfg.Mode == ModeRemote {
 		m.startRemoteLocked(ctx)
@@ -341,6 +379,16 @@ func (m *Manager) startRuntimeLocked() {
 }
 
 func (m *Manager) stopRuntimeLocked() {
+	m.remoteCtx = nil
+	m.remoteWakePoll = nil
+	m.remoteAgentCancel = nil
+	m.remoteAgentDone = nil
+	m.remoteAgentStarted = false
+	m.remoteAgentToken = ""
+	m.remoteAgentTunnel = false
+	m.remoteAgentStatus = ""
+	m.remoteAgentError = ""
+	m.remoteInfoSynced = false
 	if m.runtimeCancel != nil {
 		m.runtimeCancel()
 		m.runtimeCancel = nil
@@ -448,6 +496,9 @@ func (m *Manager) startLocalLocked(ctx context.Context) {
 		agentCfg.Token = m.cfg.LocalAgentToken
 		agentCfg.DataDir = m.cfg.LocalDataDir
 		agentCfg.TunnelEnabled = true
+		if m.agentProxyPort >= 0 {
+			agentCfg.ProxyPort = m.agentProxyPort
+		}
 
 		client, err := agent.NewClient(agentCfg)
 		if err != nil {
@@ -496,6 +547,9 @@ func (m *Manager) startRemoteLocked(ctx context.Context) {
 	}
 
 	jar, _ := cookiejar.New(nil)
+	wakePoll := make(chan struct{}, 1)
+	m.remoteWakePoll = wakePoll
+
 	rp := &httputil.ReverseProxy{
 		FlushInterval: -1,
 		Director: func(req *http.Request) {
@@ -505,10 +559,15 @@ func (m *Manager) startRemoteLocked(ctx context.Context) {
 			if origin := req.Header.Get("Origin"); origin != "" {
 				req.Header.Set("Origin", target.Scheme+"://"+target.Host)
 			}
+			// Mirror any WebView-held session cookies into jar so background polling
+			// and /api/info token auto-discovery work even when WebView kept a session across restarts.
+			if cookies := req.Cookies(); len(cookies) > 0 {
+				jar.SetCookies(target, cookies)
+			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			// Ensure cookies from HTTPS remote servers are usable by the loopback WebView
-			// and mirrored into our CookieJar for background System Tray polling.
+			// and mirrored into our CookieJar for background System Tray & Agent polling.
 			setCookies := resp.Header.Values("Set-Cookie")
 			if len(setCookies) > 0 {
 				var parsed []*http.Cookie
@@ -528,6 +587,16 @@ func (m *Manager) startRemoteLocked(ctx context.Context) {
 					resp.Header.Add("Set-Cookie", cleaned)
 				}
 			}
+			if resp.StatusCode == http.StatusOK && resp.Request != nil && resp.Request.URL != nil {
+				switch resp.Request.URL.Path {
+				case "/api/auth/login":
+					m.signalRemotePoll()
+				case "/api/info":
+					if m.needsRemoteInfoSync() {
+						m.signalRemotePoll()
+					}
+				}
+			}
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -544,7 +613,17 @@ func (m *Manager) startRemoteLocked(ctx context.Context) {
 	m.remoteProxy = rp
 	m.remoteJar = jar
 
-	// Poll remote /api/nodes for System Tray updates.
+	if m.cfg.RemoteWithAgent {
+		if m.cfg.RemoteAgentToken != "" {
+			m.startRemoteAgentLocked(ctx, target, m.cfg.RemoteAgentToken, true)
+		} else {
+			m.remoteAgentStatus = "connecting"
+		}
+	} else {
+		m.remoteAgentStatus = "disabled"
+	}
+
+	// Poll remote /api/nodes (for System Tray) and /api/info (for local Agent auto-connect).
 	m.runtimeWG.Add(1)
 	go func() {
 		defer m.runtimeWG.Done()
@@ -552,8 +631,30 @@ func (m *Manager) startRemoteLocked(ctx context.Context) {
 		var lastDigest string
 		m.notifyTray()
 
+		baseURL := strings.TrimRight(target.String(), "/")
 		poll := func() {
-			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(target.String(), "/")+"/api/nodes", nil)
+			if m.needsRemoteInfoSync() {
+				req, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/info", nil)
+				resp, err := httpClient.Do(req)
+				if err != nil {
+					m.setRemoteAgentWaitingOrErr(ctx, "error", err.Error())
+				} else {
+					func() {
+						defer resp.Body.Close()
+						switch resp.StatusCode {
+						case http.StatusOK:
+							var info server.ServerInfo
+							if json.NewDecoder(resp.Body).Decode(&info) == nil {
+								m.handleRemoteServerInfo(ctx, target, info)
+							}
+						case http.StatusUnauthorized, http.StatusForbidden:
+							m.setRemoteAgentWaitingOrErr(ctx, "waiting_auth", "")
+						}
+					}()
+				}
+			}
+
+			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/nodes", nil)
 			resp, err := httpClient.Do(req)
 			if err != nil {
 				return
@@ -586,11 +687,179 @@ func (m *Manager) startRemoteLocked(ctx context.Context) {
 			select {
 			case <-ctx.Done():
 				return
+			case <-wakePoll:
+				poll()
 			case <-ticker.C:
 				poll()
 			}
 		}
 	}()
+}
+
+func (m *Manager) signalRemotePoll() {
+	m.mu.RLock()
+	ch := m.remoteWakePoll
+	m.mu.RUnlock()
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func (m *Manager) needsRemoteInfoSync() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.cfg.Mode != ModeRemote || !m.cfg.RemoteWithAgent {
+		return false
+	}
+	return !m.remoteInfoSynced || m.remoteAgentStatus == "waiting_auth" || m.remoteAgentStatus == "error"
+}
+
+func (m *Manager) setRemoteAgentWaitingOrErr(ctx context.Context, status, errMsg string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ctx.Err() != nil || m.remoteCtx != ctx || m.remoteAgentStarted {
+		return
+	}
+	m.remoteAgentStatus = status
+	m.remoteAgentError = errMsg
+}
+
+func (m *Manager) handleRemoteServerInfo(ctx context.Context, target *url.URL, info server.ServerInfo) {
+	m.mu.Lock()
+	if ctx.Err() != nil || m.remoteCtx != ctx || m.cfg.Mode != ModeRemote || !m.cfg.RemoteWithAgent {
+		m.mu.Unlock()
+		return
+	}
+	m.remoteInfoSynced = true
+
+	token := strings.TrimSpace(info.AgentToken)
+	if token != "" && token != m.cfg.RemoteAgentToken {
+		next := m.cfg
+		next.RemoteAgentToken = token
+		if err := SaveConfig(m.cfgPath, next); err != nil {
+			log.Printf("[desktop] warning: persist discovered remote agent token failed: %v", err)
+		} else {
+			m.cfg = next
+		}
+	}
+	effectiveToken := token
+	if effectiveToken == "" {
+		effectiveToken = m.cfg.RemoteAgentToken
+	}
+	tunnelEnabled := info.TunnelEnabled
+
+	if m.remoteAgentStarted && m.remoteAgentToken == effectiveToken && m.remoteAgentTunnel == tunnelEnabled {
+		m.mu.Unlock()
+		return
+	}
+
+	if m.remoteAgentStarted {
+		cancel := m.remoteAgentCancel
+		done := m.remoteAgentDone
+		m.remoteAgentCancel = nil
+		m.remoteAgentDone = nil
+		m.remoteAgentStarted = false
+		m.mu.Unlock()
+
+		if cancel != nil {
+			cancel()
+		}
+		if done != nil {
+			<-done
+		}
+
+		m.mu.Lock()
+		if ctx.Err() != nil || m.remoteCtx != ctx || m.cfg.Mode != ModeRemote || !m.cfg.RemoteWithAgent {
+			m.mu.Unlock()
+			return
+		}
+	}
+
+	m.startRemoteAgentLocked(ctx, target, effectiveToken, tunnelEnabled)
+	m.mu.Unlock()
+}
+
+func (m *Manager) startRemoteAgentLocked(ctx context.Context, target *url.URL, token string, tunnelEnabled bool) {
+	agentCfg := config.Default().Agent
+	agentCfg.ServerURL = remoteAgentWSURL(target)
+	agentCfg.Token = token
+	agentCfg.DataDir = m.cfg.LocalDataDir
+	agentCfg.TunnelEnabled = tunnelEnabled
+	if tunnelEnabled {
+		agentCfg.AccessMode = string(protocol.AccessTunnel)
+	} else {
+		agentCfg.AccessMode = string(protocol.AccessDirectLAN)
+	}
+	if m.agentProxyPort >= 0 {
+		agentCfg.ProxyPort = m.agentProxyPort
+	}
+
+	client, err := agent.NewClient(agentCfg)
+	if err != nil {
+		m.remoteAgentStatus = "error"
+		m.remoteAgentError = err.Error()
+		log.Printf("[desktop] remote embedded agent init failed: %v", err)
+		return
+	}
+
+	agentCtx, agentCancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	m.remoteAgentCancel = agentCancel
+	m.remoteAgentDone = done
+	m.remoteAgentStarted = true
+	m.remoteAgentToken = token
+	m.remoteAgentTunnel = tunnelEnabled
+	m.remoteAgentStatus = "connecting"
+	m.remoteAgentError = ""
+
+	client.SetOnConnectionChange(func(connected bool, connErr error) {
+		m.mu.Lock()
+		if m.remoteCtx == ctx && m.remoteAgentCancel != nil && m.remoteAgentToken == token {
+			if connected {
+				m.remoteAgentStatus = "connected"
+				m.remoteAgentError = ""
+			} else if connErr != nil {
+				m.remoteAgentStatus = "error"
+				m.remoteAgentError = connErr.Error()
+			}
+		}
+		m.mu.Unlock()
+		if connected {
+			m.signalRemotePoll()
+		}
+	})
+
+	m.runtimeWG.Add(1)
+	go func() {
+		defer m.runtimeWG.Done()
+		defer close(done)
+		if err := client.Run(agentCtx); err != nil {
+			log.Printf("[desktop] remote embedded agent error: %v", err)
+			m.mu.Lock()
+			if m.remoteCtx == ctx && m.remoteAgentToken == token {
+				m.remoteAgentStatus = "error"
+				m.remoteAgentError = err.Error()
+			}
+			m.mu.Unlock()
+		}
+	}()
+}
+
+func remoteAgentWSURL(target *url.URL) string {
+	u := *target
+	if strings.EqualFold(u.Scheme, "https") {
+		u.Scheme = "wss"
+	} else {
+		u.Scheme = "ws"
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + "/ws/agent"
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
 }
 
 func (m *Manager) buildBridgeHandler() http.Handler {
@@ -601,17 +870,24 @@ func (m *Manager) buildBridgeHandler() http.Handler {
 	})
 
 	mux.HandleFunc("POST /_desktop/config", func(w http.ResponseWriter, r *http.Request) {
+		cur := m.Config()
 		var body struct {
 			Config
-			ClearLocalPassword bool `json:"clearLocalPassword"`
+			ClearLocalPassword    bool `json:"clearLocalPassword"`
+			ClearRemoteAgentToken bool `json:"clearRemoteAgentToken"`
 		}
+		body.Config.LocalWithAgent = cur.LocalWithAgent
+		body.Config.RemoteWithAgent = cur.RemoteWithAgent
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeDesktopJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
 			return
 		}
 		next := body.Config
 		if next.LocalPassword == "" && !body.ClearLocalPassword {
-			next.LocalPassword = m.Config().LocalPassword
+			next.LocalPassword = cur.LocalPassword
+		}
+		if next.RemoteAgentToken == "" && !body.ClearRemoteAgentToken && normalizeRemoteURL(next.RemoteURL) == cur.RemoteURL {
+			next.RemoteAgentToken = cur.RemoteAgentToken
 		}
 		state, err := m.ApplyConfig(next)
 		if err != nil {

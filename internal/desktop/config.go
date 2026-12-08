@@ -22,15 +22,17 @@ const (
 
 // Config holds persistent AgyHub Desktop preferences.
 type Config struct {
-	Mode            Mode   `json:"mode"`
-	RemoteURL       string `json:"remoteUrl"`
-	LocalListen     string `json:"localListen"`
-	LocalWithAgent  bool   `json:"localWithAgent"`
-	LocalDataDir    string `json:"localDataDir"`
-	LocalAgentToken string `json:"localAgentToken"`
-	LocalPassword   string `json:"localPassword"`
-	OpenHubInApp    bool   `json:"openHubInApp"`
-	MinimizeToTray  bool   `json:"minimizeToTray"`
+	Mode             Mode   `json:"mode"`
+	RemoteURL        string `json:"remoteUrl"`
+	RemoteWithAgent  bool   `json:"remoteWithAgent"`
+	RemoteAgentToken string `json:"remoteAgentToken"`
+	LocalListen      string `json:"localListen"`
+	LocalWithAgent   bool   `json:"localWithAgent"`
+	LocalDataDir     string `json:"localDataDir"`
+	LocalAgentToken  string `json:"localAgentToken"`
+	LocalPassword    string `json:"localPassword"`
+	OpenHubInApp     bool   `json:"openHubInApp"`
+	MinimizeToTray   bool   `json:"minimizeToTray"`
 }
 
 // DefaultConfig returns sensible initial Desktop settings using UserConfigDir.
@@ -48,15 +50,17 @@ func DefaultConfig(baseDir string) (Config, error) {
 		return Config{}, err
 	}
 	return Config{
-		Mode:            ModeLocal,
-		RemoteURL:       "",
-		LocalListen:     "127.0.0.1:18300",
-		LocalWithAgent:  true,
-		LocalDataDir:    filepath.Join(baseDir, "data"),
-		LocalAgentToken: tok,
-		LocalPassword:   "",
-		OpenHubInApp:    true,
-		MinimizeToTray:  true,
+		Mode:             ModeLocal,
+		RemoteURL:        "",
+		RemoteWithAgent:  true,
+		RemoteAgentToken: "",
+		LocalListen:      "127.0.0.1:18300",
+		LocalWithAgent:   true,
+		LocalDataDir:     filepath.Join(baseDir, "data"),
+		LocalAgentToken:  tok,
+		LocalPassword:    "",
+		OpenHubInApp:     true,
+		MinimizeToTray:   true,
 	}, nil
 }
 
@@ -140,6 +144,7 @@ func normalizeConfig(cfg *Config, def Config) {
 		cfg.LocalAgentToken = def.LocalAgentToken
 	}
 	cfg.RemoteURL = normalizeRemoteURL(cfg.RemoteURL)
+	cfg.RemoteAgentToken = strings.TrimSpace(cfg.RemoteAgentToken)
 }
 
 func normalizeRemoteURL(raw string) string {

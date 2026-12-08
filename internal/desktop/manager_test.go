@@ -8,11 +8,13 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
 
 	"agyhub/internal/protocol"
+	"agyhub/internal/server"
 )
 
 func TestDesktopManagerLocalAndRemoteModeSwitch(t *testing.T) {
@@ -41,6 +43,7 @@ func TestDesktopManagerLocalAndRemoteModeSwitch(t *testing.T) {
 
 	cfg.LocalListen = "127.0.0.1:0"
 	cfg.LocalWithAgent = false
+	cfg.RemoteWithAgent = false
 	cfg.LocalPassword = "super-secret-ui-password"
 	state, err := mgr.ApplyConfig(cfg)
 	if err != nil {
@@ -89,9 +92,9 @@ func TestDesktopManagerLocalAndRemoteModeSwitch(t *testing.T) {
 	}
 
 	// Spin up a mock remote AgyHub server (with Secure cookie + /api/nodes + open-url).
-	var gotRemoteHost string
+	var gotRemoteHost atomic.Value
 	remoteSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotRemoteHost = r.Host
+		gotRemoteHost.Store(r.Host)
 		switch r.URL.Path {
 		case "/api/auth/login":
 			http.SetCookie(w, &http.Cookie{
@@ -160,8 +163,9 @@ func TestDesktopManagerLocalAndRemoteModeSwitch(t *testing.T) {
 	}
 	_ = json.NewDecoder(openResp.Body).Decode(&openBody)
 	_ = openResp.Body.Close()
-	if !strings.HasPrefix(openBody.URL, "http://127.0.0.1:19001/#t=secret") || gotRemoteHost == "" {
-		t.Fatalf("unexpected open-url %q (remoteHost=%q)", openBody.URL, gotRemoteHost)
+	hostStr, _ := gotRemoteHost.Load().(string)
+	if !strings.HasPrefix(openBody.URL, "http://127.0.0.1:19001/#t=secret") || hostStr == "" {
+		t.Fatalf("unexpected open-url %q (remoteHost=%q)", openBody.URL, hostStr)
 	}
 
 	// Wait briefly for remote tray poller to pick up the remote node.
@@ -185,4 +189,235 @@ func TestDesktopManagerLocalAndRemoteModeSwitch(t *testing.T) {
 	if state.Mode != ModeLocal || state.LocalActualPort == "" {
 		t.Fatalf("unexpected state after switch back to local: %+v", state)
 	}
+}
+
+func TestDesktopRemoteModeAutoConnectsLocalAgent(t *testing.T) {
+	// 1. Start a real remote AgyHub Server with UI password + Agent token + Tunnel enabled.
+	remoteStore, err := server.NewSQLiteStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewSQLiteStore failed: %v", err)
+	}
+	defer func() { _ = remoteStore.Close() }()
+
+	remoteHub, err := server.NewHub(remoteStore, server.TunnelConfig{
+		Enabled:   true,
+		Bind:      "127.0.0.1",
+		PortStart: 19200,
+		PortEnd:   19299,
+	})
+	if err != nil {
+		t.Fatalf("NewHub failed: %v", err)
+	}
+	defer remoteHub.Close()
+
+	const (
+		remoteAgentToken = "remote-secret-token-123"
+		remoteUIPassword = "remote-ui-password-456"
+	)
+	remoteAuth := server.NewAuthManager(remoteAgentToken, remoteUIPassword)
+	remoteSrv := httptest.NewServer(server.NewHandler(remoteHub, remoteAuth, server.ServerInfo{
+		Version:       "test",
+		AgentToken:    remoteAgentToken,
+		Mode:          "server",
+		TunnelEnabled: true,
+	}, nil))
+	defer remoteSrv.Close()
+
+	// 2. Start Desktop Manager in ModeRemote with RemoteWithAgent=true and NO token configured.
+	baseDir := t.TempDir()
+	uiFS := fstest.MapFS{
+		"index.html": {Data: []byte("<!doctype html><title>AgyHub Desktop UI</title>")},
+	}
+	mgr, err := NewManager(baseDir, uiFS)
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+	mgr.agentProxyPort = 0
+	defer mgr.Shutdown()
+
+	cfg := mgr.Config()
+	if !cfg.RemoteWithAgent {
+		t.Fatalf("expected RemoteWithAgent default true")
+	}
+	cfg.Mode = ModeRemote
+	cfg.RemoteURL = remoteSrv.URL
+	cfg.RemoteWithAgent = true
+	cfg.RemoteAgentToken = ""
+	cfg.LocalWithAgent = false
+	cfg.LocalListen = "127.0.0.1:0"
+
+	if _, err := mgr.ApplyConfig(cfg); err != nil {
+		t.Fatalf("ApplyConfig remote failed: %v", err)
+	}
+
+	// Before login, /api/info returns 401 so agent waits for authentication.
+	waitForCondition(t, 2*time.Second, func() bool {
+		return mgr.State().RemoteAgentStatus == "waiting_auth"
+	}, "remote agent to enter waiting_auth before login")
+
+	// 3. Log in through the Desktop loopback bridge; manager should auto-discover token and connect local agent.
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	loginResp, err := client.Post(
+		mgr.BridgeURL()+"/api/auth/login",
+		"application/json",
+		bytes.NewBufferString(`{"password":"`+remoteUIPassword+`"}`),
+	)
+	if err != nil {
+		t.Fatalf("login failed: %v", err)
+	}
+	_ = loginResp.Body.Close()
+	if loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 login, got %d", loginResp.StatusCode)
+	}
+
+	waitForCondition(t, 4*time.Second, func() bool {
+		st := mgr.State()
+		nodes := remoteHub.ListNodes()
+		return st.RemoteAgentStatus == "connected" && st.HasRemoteAgentToken &&
+			len(nodes) == 1 && nodes[0].Online && nodes[0].TunnelConnected
+	}, "local agent to auto-connect to remote server with tunnel")
+
+	// Verify /_desktop/state never leaks RemoteAgentToken in plaintext.
+	stateResp, err := http.Get(mgr.BridgeURL() + "/_desktop/state")
+	if err != nil {
+		t.Fatalf("GET /_desktop/state failed: %v", err)
+	}
+	stateRaw, _ := io.ReadAll(stateResp.Body)
+	_ = stateResp.Body.Close()
+	if strings.Contains(string(stateRaw), remoteAgentToken) {
+		t.Fatalf("/_desktop/state leaked plaintext remoteAgentToken: %s", string(stateRaw))
+	}
+
+	// Verify discovered token was persisted to desktop.json for future restarts.
+	persisted, _, err := LoadOrCreateConfig(baseDir)
+	if err != nil {
+		t.Fatalf("LoadOrCreateConfig failed: %v", err)
+	}
+	if persisted.RemoteAgentToken != remoteAgentToken {
+		t.Fatalf("expected persisted RemoteAgentToken %q, got %q", remoteAgentToken, persisted.RemoteAgentToken)
+	}
+
+	// 4. Verify switching back to ModeLocal cleanly disconnects the remote embedded agent.
+	cfg = mgr.Config()
+	cfg.Mode = ModeLocal
+	if _, err := mgr.ApplyConfig(cfg); err != nil {
+		t.Fatalf("switch back to local failed: %v", err)
+	}
+	waitForCondition(t, 3*time.Second, func() bool {
+		nodes := remoteHub.ListNodes()
+		if len(nodes) != 1 || nodes[0].Online {
+			return false
+		}
+		audits, err := remoteHub.ListAudit(10, nodes[0].ID)
+		if err != nil {
+			return false
+		}
+		for _, a := range audits {
+			if a.Action == "node.offline" {
+				return true
+			}
+		}
+		return false
+	}, "remote node to go offline after switching away from ModeRemote")
+}
+
+func TestDesktopRemoteModeExplicitTokenAndURLSwitch(t *testing.T) {
+	remoteStore, err := server.NewSQLiteStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewSQLiteStore failed: %v", err)
+	}
+	defer func() { _ = remoteStore.Close() }()
+
+	remoteHub, err := server.NewHub(remoteStore, server.TunnelConfig{
+		Enabled:   true,
+		Bind:      "127.0.0.1",
+		PortStart: 19300,
+		PortEnd:   19399,
+	})
+	if err != nil {
+		t.Fatalf("NewHub failed: %v", err)
+	}
+	defer remoteHub.Close()
+
+	const (
+		remoteAgentToken = "explicit-token-abc"
+		remoteUIPassword = "locked-ui-password"
+	)
+	remoteAuth := server.NewAuthManager(remoteAgentToken, remoteUIPassword)
+	remoteSrv := httptest.NewServer(server.NewHandler(remoteHub, remoteAuth, server.ServerInfo{
+		Version:       "test",
+		AgentToken:    remoteAgentToken,
+		Mode:          "server",
+		TunnelEnabled: true,
+	}, nil))
+	defer remoteSrv.Close()
+
+	baseDir := t.TempDir()
+	uiFS := fstest.MapFS{
+		"index.html": {Data: []byte("<!doctype html><title>AgyHub Desktop UI</title>")},
+	}
+	mgr, err := NewManager(baseDir, uiFS)
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+	mgr.agentProxyPort = 0
+	defer mgr.Shutdown()
+
+	// With explicit token, local agent should connect immediately without needing UI login.
+	cfg := mgr.Config()
+	cfg.Mode = ModeRemote
+	cfg.RemoteURL = remoteSrv.URL
+	cfg.RemoteWithAgent = true
+	cfg.RemoteAgentToken = remoteAgentToken
+	if _, err := mgr.ApplyConfig(cfg); err != nil {
+		t.Fatalf("ApplyConfig failed: %v", err)
+	}
+
+	waitForCondition(t, 4*time.Second, func() bool {
+		nodes := remoteHub.ListNodes()
+		return mgr.State().RemoteAgentStatus == "connected" && len(nodes) == 1 && nodes[0].Online
+	}, "local agent with explicit token to connect without UI login")
+
+	// Changing remoteUrl via /_desktop/config without specifying a new token should clear old token.
+	payload := `{"mode":"remote","remoteUrl":"http://127.0.0.1:1","remoteWithAgent":false}`
+	resp, err := http.Post(mgr.BridgeURL()+"/_desktop/config", "application/json", strings.NewReader(payload))
+	if err != nil {
+		t.Fatalf("POST /_desktop/config failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from /_desktop/config, got %d", resp.StatusCode)
+	}
+	if mgr.State().HasRemoteAgentToken {
+		t.Fatalf("expected old RemoteAgentToken cleared when switching remoteUrl")
+	}
+	waitForCondition(t, 3*time.Second, func() bool {
+		nodes := remoteHub.ListNodes()
+		if len(nodes) != 1 || nodes[0].Online {
+			return false
+		}
+		audits, err := remoteHub.ListAudit(10, nodes[0].ID)
+		if err != nil {
+			return false
+		}
+		for _, a := range audits {
+			if a.Action == "node.offline" {
+				return true
+			}
+		}
+		return false
+	}, "remote node to go offline after disabling remote agent")
+}
+
+func waitForCondition(t *testing.T, timeout time.Duration, cond func() bool, desc string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
 }
