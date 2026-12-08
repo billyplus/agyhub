@@ -72,7 +72,31 @@ flowchart LR
 
 ## Installation
 
-### Option 1: Prebuilt Binaries & Desktop Installers (Recommended)
+### Option 1: One-Line Install & Update (Linux / macOS, Recommended)
+
+Automatically detects your OS/architecture, checks the installed version, downloads & verifies the latest release from GitHub, and updates `agyhub` in place:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/billyplus/agyhub/main/scripts/install.sh | sh
+```
+
+Common options (passed via `sh -s --`):
+
+```bash
+# Install a specific version
+curl -fsSL https://raw.githubusercontent.com/billyplus/agyhub/main/scripts/install.sh | sh -s -- --version v0.1.0
+
+# Install to a custom directory
+curl -fsSL https://raw.githubusercontent.com/billyplus/agyhub/main/scripts/install.sh | sh -s -- --install-dir ~/.local/bin
+
+# Include pre-releases / force reinstall
+curl -fsSL https://raw.githubusercontent.com/billyplus/agyhub/main/scripts/install.sh | sh -s -- --prerelease --force
+```
+
+> [!NOTE]
+> If `agyhub` is running as a `systemd` service (`agyhub.service`), the script restarts it automatically after upgrading (which also restarts its managed `agy --hub` process; pass `--no-restart` to skip). Plan upgrades when no `agy` tasks are active.
+
+### Option 2: Prebuilt Binaries & Desktop Installers
 
 Download the archive or installer for your platform from [GitHub Releases](https://github.com/billyplus/agyhub/releases):
 
@@ -81,7 +105,7 @@ Download the archive or installer for your platform from [GitHub Releases](https
 | **CLI (`server` / `agent` / `all`)** | `agyhub-<ver>-windows-*.zip` | `agyhub-<ver>-darwin-*.tar.gz` | `agyhub-<ver>-linux-*.tar.gz` |
 | **Desktop App (Wails v3)** | `AgyHub-desktop-<ver>-windows-*.zip` | `AgyHub-<ver>-darwin-*.dmg` | `AgyHub-desktop-<ver>-linux-*.tar.gz` |
 
-### Option 2: Docker / Docker Compose (Control Plane)
+### Option 3: Docker / Docker Compose (Control Plane)
 
 Deploy `agyhub server` on a VPS, NAS, or homelab host using [Dockerfile](./Dockerfile) and [docker-compose.yml](./docker-compose.yml):
 
@@ -99,7 +123,7 @@ docker compose up -d
 Open `http://<server-ip>:18300` (or place Nginx / Caddy / Tailscale Serve in front for HTTPS).
 If `AGYHUB_AGENT_TOKEN` or `AGYHUB_SERVER_PASSWORD` is left empty, check `docker compose logs agyhub` for the auto-generated credentials.
 
-### Option 3: Build from Source
+### Option 4: Build from Source
 
 Requires **Go 1.27+** (see [go.mod](./go.mod)) and **Node.js 18+** (`npm`).
 
@@ -198,7 +222,7 @@ agyhub all --listen :18300 --agent-token "your-secret-token"
 │   └── tunnel/           # yamux-over-WebSocket tunnel wrapper
 ├── web/                  # React + TypeScript + Tailwind CSS frontend (embedded in binary)
 ├── docs/                 # Architecture and design documentation
-├── scripts/              # Cross-platform build scripts
+├── scripts/              # Install script and cross-platform build scripts
 ├── Dockerfile            # Multi-stage container build for agyhub server
 ├── docker-compose.yml    # Ready-to-run Compose stack for VPS / NAS
 └── agyhub.example.yaml   # Example configuration file

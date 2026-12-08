@@ -72,7 +72,31 @@ flowchart LR
 
 ## 安装方式
 
-### 方式一：下载预编译二进制 / 桌面端安装包（推荐）
+### 方式一：一键安装与自动更新（Linux / macOS，推荐）
+
+脚本会自动识别系统与 CPU 架构、检查本机已安装版本、从 GitHub Releases 下载并校验 SHA256 后原地替换二进制文件：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/billyplus/agyhub/main/scripts/install.sh | sh
+```
+
+常用参数（通过 `sh -s --` 传入）：
+
+```bash
+# 安装指定版本
+curl -fsSL https://raw.githubusercontent.com/billyplus/agyhub/main/scripts/install.sh | sh -s -- --version v0.1.0
+
+# 安装到指定目录
+curl -fsSL https://raw.githubusercontent.com/billyplus/agyhub/main/scripts/install.sh | sh -s -- --install-dir ~/.local/bin
+
+# 允许安装预发布版 / 强制重装
+curl -fsSL https://raw.githubusercontent.com/billyplus/agyhub/main/scripts/install.sh | sh -s -- --prerelease --force
+```
+
+> [!NOTE]
+> 若 `agyhub` 通过 `systemd`（系统服务或 `--user` 服务）运行，更新后脚本会自动重启服务（会同步重启托管的 `agy --hub` 进程，可加 `--no-restart` 跳过）。建议在没有 `agy` 任务运行时执行升级。
+
+### 方式二：下载预编译二进制 / 桌面端安装包
 
 前往 [GitHub Releases](https://github.com/billyplus/agyhub/releases) 下载对应平台产物：
 
@@ -81,7 +105,7 @@ flowchart LR
 | **CLI（`server` / `agent` / `all`）** | `agyhub-<ver>-windows-*.zip` | `agyhub-<ver>-darwin-*.tar.gz` | `agyhub-<ver>-linux-*.tar.gz` |
 | **桌面客户端（Wails v3）** | `AgyHub-desktop-<ver>-windows-*.zip` | `AgyHub-<ver>-darwin-*.dmg` | `AgyHub-desktop-<ver>-linux-*.tar.gz` |
 
-### 方式二：Docker / Docker Compose 部署服务端
+### 方式三：Docker / Docker Compose 部署服务端
 
 使用仓库根目录的 [Dockerfile](./Dockerfile) 与 [docker-compose.yml](./docker-compose.yml) 在 VPS / NAS 上一键拉起 `agyhub server`：
 
@@ -99,7 +123,7 @@ docker compose up -d
 启动后访问 `http://<server-ip>:18300`（公网环境请前置 Nginx / Caddy / Tailscale Serve 终止 HTTPS）。
 如果未设置 `AGYHUB_AGENT_TOKEN` 或 `AGYHUB_SERVER_PASSWORD`，可通过 `docker compose logs agyhub` 查看启动时自动生成的随机密钥。
 
-### 方式三：从源码构建
+### 方式四：从源码构建
 
 需要 **Go 1.27+**（见 [go.mod](./go.mod)）和 **Node.js 18+**（`npm`）。
 
@@ -198,7 +222,7 @@ agyhub all --listen :18300 --agent-token "your-secret-token"
 │   └── tunnel/           # yamux over WebSocket 隧道封装
 ├── web/                  # React + TypeScript + Tailwind CSS 前端（内嵌至二进制）
 ├── docs/                 # 架构设计文档
-├── scripts/              # 跨平台构建脚本
+├── scripts/              # 一键安装脚本与跨平台构建脚本
 ├── Dockerfile            # 服务端多阶段容器构建文件
 ├── docker-compose.yml    # VPS / NAS 开箱即用编排文件
 └── agyhub.example.yaml   # 示例配置文件
