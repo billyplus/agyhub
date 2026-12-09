@@ -75,12 +75,27 @@ export interface ServerInfo {
   tunnelEnabled: boolean
 }
 
+export interface PluginConfig {
+  enabled: boolean
+  source?: 'builtin' | 'custom'
+  scope?: 'global' | 'nodes'
+  nodeIds?: string[]
+  options?: Record<string, unknown>
+}
+
+export interface ExtensionsConfig {
+  enabled: boolean
+  version?: string
+  plugins: Record<string, PluginConfig>
+}
+
 export interface UIEvent {
-  type: 'nodes_snapshot' | 'node_updated' | 'node_removed' | 'node_log'
+  type: 'nodes_snapshot' | 'node_updated' | 'node_removed' | 'node_log' | 'extensions_updated'
   nodeId?: string
   node?: NodeInfo
   nodes?: NodeInfo[]
   log?: LogEntry
+  extensions?: ExtensionsConfig
 }
 
 export type DesktopMode = 'local' | 'remote'

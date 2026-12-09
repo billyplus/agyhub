@@ -10,6 +10,7 @@ import {
   Orbit,
   Play,
   Plus,
+  Puzzle,
   Search,
   ShieldCheck,
   Sun,
@@ -20,6 +21,7 @@ import { api } from './api'
 import { AddNodeModal } from './components/AddNodeModal'
 import { AuditDrawer } from './components/AuditDrawer'
 import { DesktopSettingsModal } from './components/DesktopSettingsModal'
+import { ExtensionsModal } from './components/ExtensionsModal'
 import { LoginScreen } from './components/LoginScreen'
 import { LogsDrawer } from './components/LogsDrawer'
 import { NodeCard } from './components/NodeCard'
@@ -29,6 +31,7 @@ import type {
   AuthState,
   DesktopConfigPayload,
   DesktopState,
+  ExtensionsConfig,
   LogEntry,
   NodeConfigPatch,
   NodeInfo,
@@ -47,6 +50,8 @@ export const App: React.FC = () => {
 
   const [addOpen, setAddOpen] = useState(false)
   const [auditOpen, setAuditOpen] = useState(false)
+  const [extensionsOpen, setExtensionsOpen] = useState(false)
+  const [extensionsCfg, setExtensionsCfg] = useState<ExtensionsConfig | null>(null)
   const [desktopState, setDesktopState] = useState<DesktopState | null>(null)
   const [desktopSettingsOpen, setDesktopSettingsOpen] = useState(false)
   const [settingsNode, setSettingsNode] = useState<NodeInfo | null>(null)
@@ -68,8 +73,12 @@ export const App: React.FC = () => {
       const a = await api.getAuthMe()
       setAuth(a)
       if (!a.authRequired || a.authenticated) {
-        const info = await api.getInfo()
+        const [info, extRes] = await Promise.all([
+          api.getInfo(),
+          api.getExtensions().catch(() => null),
+        ])
         setServerInfo(info)
+        if (extRes?.config) setExtensionsCfg(extRes.config)
       }
     } catch {
       setAuth({ authRequired: false, authenticated: true })
@@ -98,7 +107,11 @@ export const App: React.FC = () => {
     })
   }, [])
 
-  const { nodes, connected, setNodes } = useAgyHubWS(wsEnabled, handleIncomingLog)
+  const handleExtensionsUpdated = useCallback((cfg: ExtensionsConfig) => {
+    setExtensionsCfg(cfg)
+  }, [])
+
+  const { nodes, connected, setNodes } = useAgyHubWS(wsEnabled, handleIncomingLog, handleExtensionsUpdated)
 
   const filteredNodes = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -196,6 +209,13 @@ export const App: React.FC = () => {
     } finally {
       setLogsLoading(false)
     }
+  }
+
+  const handleSaveExtensions = async (cfg: ExtensionsConfig): Promise<ExtensionsConfig> => {
+    const res = await api.saveExtensions(cfg)
+    setExtensionsCfg(res.config)
+    showToast('ok', '页面增强配置已同步至所有节点（刷新 Hub 页面生效）')
+    return res.config
   }
 
   const handleSaveConfig = async (nodeId: string, patch: NodeConfigPatch) => {
@@ -330,6 +350,23 @@ export const App: React.FC = () => {
             >
               <Plus className="h-4 w-4" />
               添加节点
+            </button>
+
+            <button
+              onClick={async () => {
+                setExtensionsOpen(true)
+                try {
+                  const res = await api.getExtensions()
+                  if (res?.config) setExtensionsCfg(res.config)
+                } catch {
+                  // keep cached state
+                }
+              }}
+              title="管理 Hub 页面增强插件（主题 / Token HUD / 节点标识）"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              <Puzzle className={`h-4 w-4 ${extensionsCfg?.enabled === false ? 'text-slate-400' : 'text-violet-500'}`} />
+              <span className="hidden md:inline">页面增强</span>
             </button>
 
             <button
@@ -506,6 +543,13 @@ export const App: React.FC = () => {
       <AddNodeModal open={addOpen} agentToken={serverInfo?.agentToken} onClose={() => setAddOpen(false)} />
 
       <AuditDrawer open={auditOpen} onClose={() => setAuditOpen(false)} />
+
+      <ExtensionsModal
+        open={extensionsOpen}
+        config={extensionsCfg}
+        onClose={() => setExtensionsOpen(false)}
+        onSave={handleSaveExtensions}
+      />
 
       <DesktopSettingsModal
         open={desktopSettingsOpen}

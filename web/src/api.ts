@@ -4,6 +4,7 @@ import type {
   AuthState,
   DesktopConfigPayload,
   DesktopState,
+  ExtensionsConfig,
   LogEntry,
   NodeConfigPatch,
   NodeInfo,
@@ -60,6 +61,12 @@ export const api = {
     if (nodeId) params.set('nodeId', nodeId)
     return request<{ logs: AuditLogEntry[] }>(`/api/audit?${params.toString()}`)
   },
+  getExtensions: () => request<{ config: ExtensionsConfig }>('/api/extensions'),
+  saveExtensions: (cfg: ExtensionsConfig) =>
+    request<{ ok: boolean; config: ExtensionsConfig }>('/api/extensions', {
+      method: 'PUT',
+      body: JSON.stringify(cfg),
+    }),
   updateConfig: (id: string, patch: NodeConfigPatch) =>
     request<{ ok: boolean; node?: NodeInfo }>(`/api/nodes/${encodeURIComponent(id)}/config`, {
       method: 'PATCH',

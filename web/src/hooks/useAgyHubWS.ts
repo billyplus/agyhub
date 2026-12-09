@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { LogEntry, NodeInfo, UIEvent } from '../types'
+import type { ExtensionsConfig, LogEntry, NodeInfo, UIEvent } from '../types'
 
 interface UseAgyHubWSResult {
   nodes: NodeInfo[]
@@ -10,11 +10,14 @@ interface UseAgyHubWSResult {
 export function useAgyHubWS(
   enabled: boolean,
   onNodeLog?: (nodeId: string, entry: LogEntry) => void,
+  onExtensionsUpdated?: (cfg: ExtensionsConfig) => void,
 ): UseAgyHubWSResult {
   const [nodes, setNodes] = useState<NodeInfo[]>([])
   const [connected, setConnected] = useState(false)
   const logHandlerRef = useRef(onNodeLog)
   logHandlerRef.current = onNodeLog
+  const extHandlerRef = useRef(onExtensionsUpdated)
+  extHandlerRef.current = onExtensionsUpdated
 
   useEffect(() => {
     if (!enabled) {
@@ -54,6 +57,8 @@ export function useAgyHubWS(
             setNodes((prev) => prev.filter((n) => n.id !== ev.nodeId))
           } else if (ev.type === 'node_log' && ev.nodeId && ev.log) {
             logHandlerRef.current?.(ev.nodeId, ev.log)
+          } else if (ev.type === 'extensions_updated' && ev.extensions) {
+            extHandlerRef.current?.(ev.extensions)
           }
         } catch {
           // ignore malformed frames
