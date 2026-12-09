@@ -63,3 +63,25 @@ func TestInjectHTML(t *testing.T) {
 		t.Fatalf("expected enabled token-hud plugin asset to remain, got: %s", outPartial)
 	}
 }
+
+func TestEmbeddedAssetsExist(t *testing.T) {
+	fsys := AssetsFS()
+	required := []string{
+		"runtime.js",
+		"plugins/theme/theme.css",
+		"plugins/theme/index.js",
+		"plugins/token-hud/index.js",
+		"plugins/node-badge/index.js",
+	}
+	for _, p := range required {
+		f, err := fsys.Open(p)
+		if err != nil {
+			t.Fatalf("missing embedded asset %s: %v", p, err)
+		}
+		info, err := f.Stat()
+		_ = f.Close()
+		if err != nil || info.Size() == 0 {
+			t.Fatalf("embedded asset %s must be non-empty", p)
+		}
+	}
+}

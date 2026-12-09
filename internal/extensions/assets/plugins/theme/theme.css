@@ -1,1 +1,344 @@
-/* AgyHub Theme Extension stylesheet (populated in Step 3) */
+/* AgyHub Official Theme Presets for agy --hub
+ * Note: agy --hub writes inline CSS custom properties to document.documentElement.style
+ * after main.js boots. Using !important on html[data-agyhub-theme="..."] ensures our
+ * theme tokens win cleanly without fighting inline mutations or causing FOUC.
+ */
+
+html[data-agyhub-font-scale] {
+  font-size: var(--agyhub-font-scale, 100%) !important;
+}
+
+/* 1. Midnight (Deep Slate Blue-Black) */
+html[data-agyhub-theme="midnight"] {
+  color-scheme: dark !important;
+  --background: #0b1120 !important;
+  --color-background: #0b1120 !important;
+  --shell: #0b1120 !important;
+  --shell-canvas: #0b1120 !important;
+  --foreground: #e2e8f0 !important;
+  --color-foreground: #e2e8f0 !important;
+  --primary: #38bdf8 !important;
+  --color-primary: #38bdf8 !important;
+  --primary-foreground: #082f49 !important;
+  --color-primary-foreground: #082f49 !important;
+  --cta: #0284c7 !important;
+  --cta-foreground: #f8fafc !important;
+  --secondary: #1e293b !important;
+  --color-secondary: #1e293b !important;
+  --secondary-foreground: #cbd5e1 !important;
+  --color-secondary-foreground: #cbd5e1 !important;
+  --muted: #111a2e !important;
+  --color-muted: #111a2e !important;
+  --muted-foreground: #94a3b8 !important;
+  --color-muted-foreground: #94a3b8 !important;
+  --placeholder: #64748b !important;
+  --color-placeholder: #64748b !important;
+  --border: #1e293b !important;
+  --color-border: #1e293b !important;
+  --card: #111827 !important;
+  --color-card: #111827 !important;
+  --card-border: #243248 !important;
+  --color-card-border: #243248 !important;
+  --sidebar: #090f1d !important;
+  --color-sidebar: #090f1d !important;
+  --sidebar-secondary: #131d33 !important;
+  --color-sidebar-secondary: #131d33 !important;
+  --sidebar-muted: #0d1526 !important;
+  --color-sidebar-muted: #0d1526 !important;
+  --glass: #111b2e !important;
+  --glass-border: #23324d !important;
+  --link: #7dd3fc !important;
+  --color-link: #7dd3fc !important;
+  --success: #34d399 !important;
+  --color-success: #34d399 !important;
+  --warning: #fbbf24 !important;
+  --color-warning: #fbbf24 !important;
+  --error: #f87171 !important;
+  --color-error: #f87171 !important;
+  --code-foreground: #fde68a !important;
+  --vscode-foreground: #e2e8f0 !important;
+  --vscode-editor-background: #0b1120 !important;
+  --vscode-sideBar-background: #090f1d !important;
+  --vscode-titleBar-activeBackground: #090f1d !important;
+  --sdk-background-base: #0b1120 !important;
+  --sdk-background-primary: #111827 !important;
+  --sdk-background-secondary: #1e293b !important;
+  --sdk-border-color: #243248 !important;
+  --sdk-color-text-base: #e2e8f0 !important;
+  --sdk-color-text-muted: #94a3b8 !important;
+  --agyhub-scroll-thumb: #334155;
+  --agyhub-scroll-track: #0b1120;
+  accent-color: #38bdf8;
+  scrollbar-color: var(--agyhub-scroll-thumb) var(--agyhub-scroll-track);
+}
+
+/* 2. Catppuccin Mocha */
+html[data-agyhub-theme="catppuccin-mocha"] {
+  color-scheme: dark !important;
+  --background: #1e1e2e !important;
+  --color-background: #1e1e2e !important;
+  --shell: #1e1e2e !important;
+  --shell-canvas: #1e1e2e !important;
+  --foreground: #cdd6f4 !important;
+  --color-foreground: #cdd6f4 !important;
+  --primary: #cba6f7 !important;
+  --color-primary: #cba6f7 !important;
+  --primary-foreground: #11111b !important;
+  --color-primary-foreground: #11111b !important;
+  --cta: #89b4fa !important;
+  --cta-foreground: #11111b !important;
+  --secondary: #313244 !important;
+  --color-secondary: #313244 !important;
+  --secondary-foreground: #bac2de !important;
+  --color-secondary-foreground: #bac2de !important;
+  --muted: #242538 !important;
+  --color-muted: #242538 !important;
+  --muted-foreground: #a6adc8 !important;
+  --color-muted-foreground: #a6adc8 !important;
+  --placeholder: #6c7086 !important;
+  --color-placeholder: #6c7086 !important;
+  --border: #313244 !important;
+  --color-border: #313244 !important;
+  --card: #242538 !important;
+  --color-card: #242538 !important;
+  --card-border: #45475a !important;
+  --color-card-border: #45475a !important;
+  --sidebar: #181825 !important;
+  --color-sidebar: #181825 !important;
+  --sidebar-secondary: #262639 !important;
+  --color-sidebar-secondary: #262639 !important;
+  --sidebar-muted: #1b1b2b !important;
+  --color-sidebar-muted: #1b1b2b !important;
+  --glass: #25263a !important;
+  --glass-border: #45475a !important;
+  --link: #89b4fa !important;
+  --color-link: #89b4fa !important;
+  --success: #a6e3a1 !important;
+  --color-success: #a6e3a1 !important;
+  --warning: #fab387 !important;
+  --color-warning: #fab387 !important;
+  --error: #f38ba8 !important;
+  --color-error: #f38ba8 !important;
+  --code-foreground: #f9e2af !important;
+  --vscode-foreground: #cdd6f4 !important;
+  --vscode-editor-background: #1e1e2e !important;
+  --vscode-sideBar-background: #181825 !important;
+  --vscode-titleBar-activeBackground: #181825 !important;
+  --sdk-background-base: #1e1e2e !important;
+  --sdk-background-primary: #242538 !important;
+  --sdk-background-secondary: #313244 !important;
+  --sdk-border-color: #45475a !important;
+  --sdk-color-text-base: #cdd6f4 !important;
+  --sdk-color-text-muted: #a6adc8 !important;
+  --agyhub-scroll-thumb: #45475a;
+  --agyhub-scroll-track: #181825;
+  accent-color: #cba6f7;
+  scrollbar-color: var(--agyhub-scroll-thumb) var(--agyhub-scroll-track);
+}
+
+/* 3. Nord */
+html[data-agyhub-theme="nord"] {
+  color-scheme: dark !important;
+  --background: #2e3440 !important;
+  --color-background: #2e3440 !important;
+  --shell: #2e3440 !important;
+  --shell-canvas: #2e3440 !important;
+  --foreground: #eceff4 !important;
+  --color-foreground: #eceff4 !important;
+  --primary: #88c0d0 !important;
+  --color-primary: #88c0d0 !important;
+  --primary-foreground: #2e3440 !important;
+  --color-primary-foreground: #2e3440 !important;
+  --cta: #5e81ac !important;
+  --cta-foreground: #eceff4 !important;
+  --secondary: #3b4252 !important;
+  --color-secondary: #3b4252 !important;
+  --secondary-foreground: #d8dee9 !important;
+  --color-secondary-foreground: #d8dee9 !important;
+  --muted: #353c4a !important;
+  --color-muted: #353c4a !important;
+  --muted-foreground: #a5b1c2 !important;
+  --color-muted-foreground: #a5b1c2 !important;
+  --placeholder: #7b88a1 !important;
+  --color-placeholder: #7b88a1 !important;
+  --border: #434c5e !important;
+  --color-border: #434c5e !important;
+  --card: #343b49 !important;
+  --color-card: #343b49 !important;
+  --card-border: #4c566a !important;
+  --color-card-border: #4c566a !important;
+  --sidebar: #272c36 !important;
+  --color-sidebar: #272c36 !important;
+  --sidebar-secondary: #353c4a !important;
+  --color-sidebar-secondary: #353c4a !important;
+  --sidebar-muted: #2b303b !important;
+  --color-sidebar-muted: #2b303b !important;
+  --glass: #343b49 !important;
+  --glass-border: #4c566a !important;
+  --link: #81a1c1 !important;
+  --color-link: #81a1c1 !important;
+  --success: #a3be8c !important;
+  --color-success: #a3be8c !important;
+  --warning: #ebcb8b !important;
+  --color-warning: #ebcb8b !important;
+  --error: #bf616a !important;
+  --color-error: #bf616a !important;
+  --code-foreground: #ebcb8b !important;
+  --vscode-foreground: #eceff4 !important;
+  --vscode-editor-background: #2e3440 !important;
+  --vscode-sideBar-background: #272c36 !important;
+  --vscode-titleBar-activeBackground: #272c36 !important;
+  --sdk-background-base: #2e3440 !important;
+  --sdk-background-primary: #343b49 !important;
+  --sdk-background-secondary: #3b4252 !important;
+  --sdk-border-color: #4c566a !important;
+  --sdk-color-text-base: #eceff4 !important;
+  --sdk-color-text-muted: #a5b1c2 !important;
+  --agyhub-scroll-thumb: #4c566a;
+  --agyhub-scroll-track: #272c36;
+  accent-color: #88c0d0;
+  scrollbar-color: var(--agyhub-scroll-thumb) var(--agyhub-scroll-track);
+}
+
+/* 4. Tokyo Night */
+html[data-agyhub-theme="tokyo-night"] {
+  color-scheme: dark !important;
+  --background: #1a1b26 !important;
+  --color-background: #1a1b26 !important;
+  --shell: #1a1b26 !important;
+  --shell-canvas: #1a1b26 !important;
+  --foreground: #c0caf5 !important;
+  --color-foreground: #c0caf5 !important;
+  --primary: #7aa2f7 !important;
+  --color-primary: #7aa2f7 !important;
+  --primary-foreground: #15161e !important;
+  --color-primary-foreground: #15161e !important;
+  --cta: #7aa2f7 !important;
+  --cta-foreground: #15161e !important;
+  --secondary: #24283b !important;
+  --color-secondary: #24283b !important;
+  --secondary-foreground: #a9b1d6 !important;
+  --color-secondary-foreground: #a9b1d6 !important;
+  --muted: #1f2335 !important;
+  --color-muted: #1f2335 !important;
+  --muted-foreground: #828bb8 !important;
+  --color-muted-foreground: #828bb8 !important;
+  --placeholder: #565f89 !important;
+  --color-placeholder: #565f89 !important;
+  --border: #292e42 !important;
+  --color-border: #292e42 !important;
+  --card: #1f2335 !important;
+  --color-card: #1f2335 !important;
+  --card-border: #333952 !important;
+  --color-card-border: #333952 !important;
+  --sidebar: #16161e !important;
+  --color-sidebar: #16161e !important;
+  --sidebar-secondary: #222536 !important;
+  --color-sidebar-secondary: #222536 !important;
+  --sidebar-muted: #191a24 !important;
+  --color-sidebar-muted: #191a24 !important;
+  --glass: #1f2335 !important;
+  --glass-border: #333952 !important;
+  --link: #bb9af7 !important;
+  --color-link: #bb9af7 !important;
+  --success: #9ece6a !important;
+  --color-success: #9ece6a !important;
+  --warning: #e0af68 !important;
+  --color-warning: #e0af68 !important;
+  --error: #f7768e !important;
+  --color-error: #f7768e !important;
+  --code-foreground: #e0af68 !important;
+  --vscode-foreground: #c0caf5 !important;
+  --vscode-editor-background: #1a1b26 !important;
+  --vscode-sideBar-background: #16161e !important;
+  --vscode-titleBar-activeBackground: #16161e !important;
+  --sdk-background-base: #1a1b26 !important;
+  --sdk-background-primary: #1f2335 !important;
+  --sdk-background-secondary: #24283b !important;
+  --sdk-border-color: #333952 !important;
+  --sdk-color-text-base: #c0caf5 !important;
+  --sdk-color-text-muted: #828bb8 !important;
+  --agyhub-scroll-thumb: #3b4261;
+  --agyhub-scroll-track: #16161e;
+  accent-color: #7aa2f7;
+  scrollbar-color: var(--agyhub-scroll-thumb) var(--agyhub-scroll-track);
+}
+
+/* 5. Soft Light (Warm Paper Eye-Care Light Theme) */
+html[data-agyhub-theme="soft-light"] {
+  color-scheme: light !important;
+  --background: #f7f6f2 !important;
+  --color-background: #f7f6f2 !important;
+  --shell: #f7f6f2 !important;
+  --shell-canvas: #f7f6f2 !important;
+  --foreground: #1e293b !important;
+  --color-foreground: #1e293b !important;
+  --primary: #2563eb !important;
+  --color-primary: #2563eb !important;
+  --primary-foreground: #ffffff !important;
+  --color-primary-foreground: #ffffff !important;
+  --cta: #2563eb !important;
+  --cta-foreground: #ffffff !important;
+  --secondary: #ebe8df !important;
+  --color-secondary: #ebe8df !important;
+  --secondary-foreground: #334155 !important;
+  --color-secondary-foreground: #334155 !important;
+  --muted: #f0eee7 !important;
+  --color-muted: #f0eee7 !important;
+  --muted-foreground: #64748b !important;
+  --color-muted-foreground: #64748b !important;
+  --placeholder: #94a3b8 !important;
+  --color-placeholder: #94a3b8 !important;
+  --border: #e2dfd5 !important;
+  --color-border: #e2dfd5 !important;
+  --card: #ffffff !important;
+  --color-card: #ffffff !important;
+  --card-border: #ddd9ce !important;
+  --color-card-border: #ddd9ce !important;
+  --sidebar: #efede6 !important;
+  --color-sidebar: #efede6 !important;
+  --sidebar-secondary: #e5e2d8 !important;
+  --color-sidebar-secondary: #e5e2d8 !important;
+  --sidebar-muted: #eae7de !important;
+  --color-sidebar-muted: #eae7de !important;
+  --glass: #ffffff !important;
+  --glass-border: #ddd9ce !important;
+  --link: #1d4ed8 !important;
+  --color-link: #1d4ed8 !important;
+  --success: #15803d !important;
+  --color-success: #15803d !important;
+  --warning: #b45309 !important;
+  --color-warning: #b45309 !important;
+  --error: #dc2626 !important;
+  --color-error: #dc2626 !important;
+  --code-foreground: #9a3412 !important;
+  --vscode-foreground: #1e293b !important;
+  --vscode-editor-background: #f7f6f2 !important;
+  --vscode-sideBar-background: #efede6 !important;
+  --vscode-titleBar-activeBackground: #efede6 !important;
+  --sdk-background-base: #f7f6f2 !important;
+  --sdk-background-primary: #ffffff !important;
+  --sdk-background-secondary: #ebe8df !important;
+  --sdk-border-color: #ddd9ce !important;
+  --sdk-color-text-base: #1e293b !important;
+  --sdk-color-text-muted: #64748b !important;
+  --agyhub-scroll-thumb: #cbd5e1;
+  --agyhub-scroll-track: #efede6;
+  accent-color: #2563eb;
+  scrollbar-color: var(--agyhub-scroll-thumb) var(--agyhub-scroll-track);
+}
+
+/* Legacy WebKit scrollbar fallback only when standard scrollbar-color is unsupported */
+@supports not (scrollbar-color: auto) {
+  html[data-agyhub-theme] *::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  html[data-agyhub-theme] *::-webkit-scrollbar-thumb {
+    background: var(--agyhub-scroll-thumb);
+    border-radius: 999px;
+  }
+  html[data-agyhub-theme] *::-webkit-scrollbar-track {
+    background: var(--agyhub-scroll-track);
+  }
+}

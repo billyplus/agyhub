@@ -1,1 +1,817 @@
-/* AgyHub Token HUD Extension (populated in Step 3) */
+(() => {
+  const ext = window.__AGYHUB_EXT__;
+  if (!ext) return;
+
+  const INDICATOR_SELECTOR = '[data-testid="context-usage-indicator"]';
+  const PANEL_SELECTOR = '[data-testid="context-usage-panel"]';
+
+  function formatTokens(n) {
+    if (!Number.isFinite(n) || n < 0) return '—';
+    if (n < 1000) return String(Math.round(n));
+    if (n < 1e6) {
+      const s = (n / 1000).toFixed(1);
+      return `${s.endsWith('.0') ? s.slice(0, -2) : s}K`;
+    }
+    const s = (n / 1e6).toFixed(2);
+    return `${s.replace(/\.?0+$/, '')}M`;
+  }
+
+  function isContextSummaryShape(obj) {
+    return (
+      obj &&
+      typeof obj === 'object' &&
+      typeof obj.usedTokens === 'number' &&
+      typeof obj.maxTokens === 'number' &&
+      obj.maxTokens > 0 &&
+      typeof obj.usedFraction === 'number'
+    );
+  }
+
+  // Shape-based read from ancestor React Fiber of [data-testid="context-usage-indicator"].
+  // Does not depend on any minified component/variable name; safely falls back to DOM aria-label.
+  function readFiberSummary(el) {
+    if (!el) return null;
+    try {
+      const keys = Object.keys(el);
+      const fiberKey = keys.find((k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
+      if (!fiberKey) return null;
+
+      let fiber = el[fiberKey];
+      for (let depth = 0; fiber && depth < 18; depth++, fiber = fiber.return) {
+        const props = fiber.memoizedProps;
+        if (props && typeof props === 'object') {
+          if (isContextSummaryShape(props.summary)) return props.summary;
+          if (isContextSummaryShape(props)) return props;
+        }
+        let hook = fiber.memoizedState;
+        for (let h = 0; hook && h < 12; h++, hook = hook.next) {
+          const val = hook.memoizedState;
+          if (isContextSummaryShape(val)) return val;
+          if (val && typeof val === 'object') {
+            if (isContextSummaryShape(val.current)) return val.current;
+            if (isContextSummaryShape(val.value)) return val.value;
+          }
+        }
+      }
+    } catch {
+      // Ignore React internals differences; DOM fallback handles everything reliably.
+    }
+    return null;
+  }
+
+  function parseIndicatorDOM(el) {
+    if (!el) return null;
+    const aria = el.getAttribute('aria-label') || '';
+    const pctMatch = aria.match(/(\d+(?:\.\d+)?)\s*%/);
+    let percent = pctMatch ? Math.round(Number(pctMatch[1])) : null;
+    const compacted = /compacted/i.test(aria);
+
+    // Fallback to SVG circle stroke-dashoffset ratio if aria-label wording changes.
+    if (percent === null) {
+      const circles = el.querySelectorAll('circle');
+      for (const c of circles) {
+        const dashArray = parseFloat(c.getAttribute('stroke-dasharray') || '');
+        const dashOffset = parseFloat(c.getAttribute('stroke-dashoffset') || '');
+        if (Number.isFinite(dashArray) && dashArray > 0 && Number.isFinite(dashOffset)) {
+          const frac = Math.max(0, Math.min(1, 1 - dashOffset / dashArray));
+          percent = Math.round(frac * 100);
+          break;
+        }
+      }
+    }
+
+    if (percent === null) return null;
+
+    const fiberData = readFiberSummary(el);
+    if (fiberData) {
+      return {
+        percent: Math.round(Math.max(0, Math.min(1, fiberData.usedFraction)) * 100),
+        usedFraction: Math.max(0, Math.min(1, fiberData.usedFraction)),
+        usedTokens: fiberData.usedTokens,
+        maxTokens: fiberData.maxTokens,
+        instructionTokens: typeof fiberData.instructionTokens === 'number' ? fiberData.instructionTokens : null,
+        conversationTokens: typeof fiberData.conversationTokens === 'number' ? fiberData.conversationTokens : null,
+        freeTokens: typeof fiberData.freeTokens === 'number' ? fiberData.freeTokens : Math.max(0, fiberData.maxTokens - fiberData.usedTokens),
+        compacted: Boolean(fiberData.compactedSinceLastCall || compacted),
+        source: 'live',
+      };
+    }
+
+    // Secondary DOM fallback: check if native popover panel is currently rendered.
+    let usedTokens = null;
+    let maxTokens = null;
+    const panel = document.querySelector(PANEL_SELECTOR);
+    if (panel) {
+      const text = panel.textContent || '';
+      const tokMatch = text.match(/([\d.]+[KM]?)\s+of\s+([\d.]+[KM]?)\s+tokens/i);
+      if (tokMatch) {
+        usedTokens = parseCompactNumber(tokMatch[1]);
+        maxTokens = parseCompactNumber(tokMatch[2]);
+      }
+    }
+
+    return {
+      percent,
+      usedFraction: Math.max(0, Math.min(1, percent / 100)),
+      usedTokens,
+      maxTokens,
+      instructionTokens: null,
+      conversationTokens: null,
+      freeTokens: usedTokens !== null && maxTokens !== null ? Math.max(0, maxTokens - usedTokens) : null,
+      compacted,
+      source: 'dom',
+    };
+  }
+
+  function parseCompactNumber(raw) {
+    if (!raw) return null;
+    const m = String(raw).trim().match(/^([\d.]+)([KM])?$/i);
+    if (!m) return null;
+    const base = parseFloat(m[1]);
+    if (!Number.isFinite(base)) return null;
+    const unit = (m[2] || '').toUpperCase();
+    if (unit === 'K') return Math.round(base * 1000);
+    if (unit === 'M') return Math.round(base * 1e6);
+    return Math.round(base);
+  }
+
+  const HUD_CSS = `
+    :host {
+      all: initial;
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      color-scheme: dark light;
+    }
+    * { box-sizing: border-box; }
+    .hud {
+      position: fixed;
+      z-index: 2147483002;
+      min-width: 176px;
+      max-width: 296px;
+      border-radius: 14px;
+      background: color-mix(in srgb, var(--hud-bg, #111827) 88%, transparent);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border: 1px solid var(--hud-border, rgba(148, 163, 184, 0.24));
+      box-shadow: 0 10px 30px -10px rgba(0, 0, 0, 0.45), 0 2px 6px rgba(0, 0, 0, 0.25);
+      color: var(--hud-fg, #f1f5f9);
+      font-size: 12px;
+      line-height: 1.35;
+      transition: border-color 180ms ease, box-shadow 180ms ease;
+    }
+    .hud.light {
+      --hud-bg: #ffffff;
+      --hud-border: rgba(100, 116, 139, 0.28);
+      --hud-fg: #0f172a;
+      --hud-muted: #64748b;
+      --hud-track: rgba(15, 23, 42, 0.1);
+      --hud-btn-hover: rgba(15, 23, 42, 0.06);
+      box-shadow: 0 10px 28px -12px rgba(15, 23, 42, 0.22), 0 2px 6px rgba(15, 23, 42, 0.08);
+    }
+    .hud.dark {
+      --hud-bg: #0f172a;
+      --hud-border: rgba(148, 163, 184, 0.22);
+      --hud-fg: #f1f5f9;
+      --hud-muted: #94a3b8;
+      --hud-track: rgba(255, 255, 255, 0.12);
+      --hud-btn-hover: rgba(255, 255, 255, 0.08);
+    }
+    .hud[data-level="warn"] {
+      border-color: rgba(251, 191, 36, 0.6);
+    }
+    .hud[data-level="danger"] {
+      border-color: rgba(248, 113, 113, 0.72);
+      box-shadow: 0 10px 30px -10px rgba(248, 113, 113, 0.35), 0 0 0 1px rgba(248, 113, 113, 0.2);
+    }
+    .bar-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 8px;
+    }
+    .drag-handle {
+      appearance: none;
+      border: 0;
+      background: transparent;
+      color: var(--hud-muted, #94a3b8);
+      padding: 3px 2px;
+      border-radius: 6px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: grab;
+      touch-action: none;
+      -webkit-user-select: none;
+      user-select: none;
+      flex-shrink: 0;
+    }
+    .drag-handle:hover, .drag-handle:focus-visible {
+      background: var(--hud-btn-hover);
+      color: var(--hud-fg);
+      outline: 2px solid #38bdf8;
+      outline-offset: 1px;
+    }
+    .drag-handle.dragging {
+      cursor: grabbing;
+    }
+    .summary-btn {
+      appearance: none;
+      border: 0;
+      background: transparent;
+      color: inherit;
+      padding: 2px 4px;
+      margin: 0;
+      border-radius: 8px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex: 1;
+      min-width: 0;
+      cursor: pointer;
+      text-align: left;
+      font: inherit;
+    }
+    .summary-btn:hover {
+      background: var(--hud-btn-hover);
+    }
+    .summary-btn:focus-visible {
+      outline: 2px solid #38bdf8;
+      outline-offset: 1px;
+    }
+    .ring {
+      width: 22px;
+      height: 22px;
+      flex-shrink: 0;
+      transform: rotate(-90deg);
+    }
+    .ring-track {
+      fill: none;
+      stroke: var(--hud-track);
+      stroke-width: 2.5;
+    }
+    .ring-fill {
+      fill: none;
+      stroke: var(--level-color, #34d399);
+      stroke-width: 2.5;
+      stroke-linecap: round;
+      transition: stroke-dashoffset 260ms ease, stroke 200ms ease;
+    }
+    .metrics {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      flex: 1;
+    }
+    .metrics-top {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      white-space: nowrap;
+    }
+    .pct {
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      color: var(--level-color, #34d399);
+      font-size: 13px;
+    }
+    .tok-text {
+      font-variant-numeric: tabular-nums;
+      color: var(--hud-fg);
+      font-size: 11.5px;
+      font-weight: 500;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .compacted-tag {
+      font-size: 10px;
+      padding: 1px 5px;
+      border-radius: 999px;
+      background: rgba(251, 191, 36, 0.18);
+      color: #f59e0b;
+      font-weight: 600;
+    }
+    .progress-mini {
+      height: 4px;
+      width: 100%;
+      border-radius: 999px;
+      background: var(--hud-track);
+      overflow: hidden;
+      margin-top: 3px;
+    }
+    .progress-mini-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: var(--level-color, #34d399);
+      transition: width 260ms ease, background-color 200ms ease;
+    }
+    .hud.compact .progress-mini {
+      display: none;
+    }
+    .hud.compact {
+      min-width: 132px;
+    }
+    .details {
+      border-top: 1px solid var(--hud-border);
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .details[hidden] {
+      display: none;
+    }
+    .stacked {
+      display: flex;
+      height: 6px;
+      border-radius: 999px;
+      overflow: hidden;
+      background: var(--hud-track);
+      gap: 1px;
+    }
+    .seg-inst { background: #38bdf8; }
+    .seg-conv { background: #a78bfa; }
+    .kv-grid {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 4px 12px;
+      font-size: 11.5px;
+      font-variant-numeric: tabular-nums;
+    }
+    .kv-label {
+      color: var(--hud-muted);
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      display: inline-block;
+    }
+    .kv-val {
+      font-weight: 600;
+      text-align: right;
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding-top: 4px;
+      border-top: 1px solid var(--hud-border);
+    }
+    .action-btn {
+      appearance: none;
+      border: 1px solid var(--hud-border);
+      background: transparent;
+      color: var(--hud-fg);
+      border-radius: 7px;
+      padding: 3px 8px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .action-btn:hover {
+      background: var(--hud-btn-hover);
+    }
+    .theme-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--hud-muted);
+    }
+    .theme-select {
+      font-size: 11px;
+      border-radius: 6px;
+      padding: 2px 6px;
+      border: 1px solid var(--hud-border);
+      background: var(--hud-bg);
+      color: var(--hud-fg);
+      max-width: 145px;
+    }
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+  `;
+
+  const RING_CIRC = 2 * Math.PI * 8.5;
+
+  const HUD_TEMPLATE = `
+    <div class="hud dark" data-level="ok" role="region" aria-label="Token 用量 HUD">
+      <div class="bar-row">
+        <button type="button" class="drag-handle" aria-label="拖拽 Token 面板，聚焦后可用方向键移动" title="拖拽移动（聚焦后支持方向键微调）">
+          <svg width="12" height="14" viewBox="0 0 12 14" fill="currentColor" aria-hidden="true">
+            <circle cx="3.5" cy="3" r="1.2"/><circle cx="8.5" cy="3" r="1.2"/>
+            <circle cx="3.5" cy="7" r="1.2"/><circle cx="8.5" cy="7" r="1.2"/>
+            <circle cx="3.5" cy="11" r="1.2"/><circle cx="8.5" cy="11" r="1.2"/>
+          </svg>
+        </button>
+        <button type="button" class="summary-btn" aria-expanded="false" title="点击展开/收起 Token 明细">
+          <svg class="ring" viewBox="0 0 22 22" aria-hidden="true">
+            <circle class="ring-track" cx="11" cy="11" r="8.5"></circle>
+            <circle class="ring-fill" cx="11" cy="11" r="8.5" stroke-dasharray="${RING_CIRC.toFixed(2)}" stroke-dashoffset="${RING_CIRC.toFixed(2)}"></circle>
+          </svg>
+          <div class="metrics">
+            <div class="metrics-top">
+              <span class="pct">--%</span>
+              <span class="tok-text">等待会话</span>
+              <span class="compacted-tag" hidden>已压缩</span>
+            </div>
+            <div class="progress-mini"><div class="progress-mini-fill" style="width:0%"></div></div>
+          </div>
+        </button>
+      </div>
+      <div class="details" hidden>
+        <div class="stacked" hidden>
+          <div class="seg-inst" style="width:0%"></div>
+          <div class="seg-conv" style="width:0%"></div>
+        </div>
+        <div class="kv-grid">
+          <span class="kv-label">上下文已用</span><span class="kv-val" data-field="used">—</span>
+          <span class="kv-label">上下文上限</span><span class="kv-val" data-field="max">—</span>
+          <span class="kv-label"><span class="dot" style="background:#38bdf8"></span>系统/指令</span><span class="kv-val" data-field="inst">—</span>
+          <span class="kv-label"><span class="dot" style="background:#a78bfa"></span>对话消息</span><span class="kv-val" data-field="conv">—</span>
+          <span class="kv-label">剩余可用</span><span class="kv-val" data-field="free">—</span>
+        </div>
+        <div class="theme-row" hidden>
+          <label for="agyhub-quick-theme">主题</label>
+          <select id="agyhub-quick-theme" class="theme-select"></select>
+        </div>
+        <div class="actions">
+          <button type="button" class="action-btn" data-action="native">原生详情</button>
+          <button type="button" class="action-btn" data-action="compact">紧凑切换</button>
+          <button type="button" class="action-btn" data-action="reset-pos">重置位置</button>
+        </div>
+      </div>
+      <div class="sr-only" aria-live="polite"></div>
+    </div>
+  `;
+
+  ext.register({
+    id: 'token-hud',
+    name: 'Token 用量 HUD',
+    onInit(ctx) {
+      const defaultPos = (ctx.options && ctx.options.position) || 'top-right';
+      const warnThreshold = Number((ctx.options && ctx.options.warnThreshold) || 80);
+      let compact = ctx.storage.get('compact', Boolean(ctx.options && ctx.options.compact));
+      let expanded = false;
+      let latestUsage = null;
+      let liveRegionTimer = null;
+
+      const overlay = ctx.mountShadow({
+        css: HUD_CSS,
+        templateHTML: HUD_TEMPLATE,
+        delegatesFocus: true,
+      });
+
+      const root = overlay.root;
+      const hud = root.querySelector('.hud');
+      const dragHandle = root.querySelector('.drag-handle');
+      const summaryBtn = root.querySelector('.summary-btn');
+      const ringFill = root.querySelector('.ring-fill');
+      const pctEl = root.querySelector('.pct');
+      const tokEl = root.querySelector('.tok-text');
+      const compactedTag = root.querySelector('.compacted-tag');
+      const miniFill = root.querySelector('.progress-mini-fill');
+      const detailsEl = root.querySelector('.details');
+      const stackedEl = root.querySelector('.stacked');
+      const segInst = root.querySelector('.seg-inst');
+      const segConv = root.querySelector('.seg-conv');
+      const liveEl = root.querySelector('.sr-only');
+      const themeRow = root.querySelector('.theme-row');
+      const themeSelect = root.querySelector('.theme-select');
+      const fields = {
+        used: root.querySelector('[data-field="used"]'),
+        max: root.querySelector('[data-field="max"]'),
+        inst: root.querySelector('[data-field="inst"]'),
+        conv: root.querySelector('[data-field="conv"]'),
+        free: root.querySelector('[data-field="free"]'),
+      };
+
+      function announce(msg) {
+        if (!liveEl) return;
+        liveEl.textContent = msg;
+        clearTimeout(liveRegionTimer);
+        liveRegionTimer = setTimeout(() => { liveEl.textContent = ''; }, 1200);
+      }
+
+      function syncColorMode() {
+        const html = document.documentElement;
+        const cs = html.style.colorScheme || window.getComputedStyle(html).colorScheme || '';
+        const isLight = html.getAttribute('data-agyhub-theme') === 'soft-light' ||
+          (cs.includes('light') && !cs.includes('dark') && !html.classList.contains('dark'));
+        hud.classList.toggle('light', isLight);
+        hud.classList.toggle('dark', !isLight);
+      }
+
+      function applyDefaultPosition() {
+        hud.style.left = '';
+        hud.style.top = '';
+        hud.style.right = '';
+        hud.style.bottom = '';
+        hud.style.transform = '';
+        if (defaultPos === 'top-center') {
+          hud.style.top = '10px';
+          hud.style.left = '50%';
+          hud.style.transform = 'translateX(-50%)';
+        } else if (defaultPos === 'bottom-right') {
+          hud.style.bottom = '14px';
+          hud.style.right = '14px';
+        } else {
+          hud.style.top = '10px';
+          hud.style.right = '14px';
+        }
+      }
+
+      function moveTo(left, top, persist) {
+        const w = hud.offsetWidth || 180;
+        const h = hud.offsetHeight || 44;
+        const maxLeft = Math.max(8, window.innerWidth - w - 8);
+        const maxTop = Math.max(8, window.innerHeight - h - 8);
+        const clampedLeft = Math.max(8, Math.min(left, maxLeft));
+        const clampedTop = Math.max(8, Math.min(top, maxTop));
+        hud.style.right = '';
+        hud.style.bottom = '';
+        hud.style.transform = '';
+        hud.style.left = `${clampedLeft}px`;
+        hud.style.top = `${clampedTop}px`;
+        if (persist) {
+          ctx.storage.set('pos', { left: clampedLeft, top: clampedTop });
+        }
+      }
+
+      function restorePosition() {
+        const saved = ctx.storage.get('pos', null);
+        if (saved && typeof saved.left === 'number' && typeof saved.top === 'number') {
+          moveTo(saved.left, saved.top, false);
+        } else {
+          applyDefaultPosition();
+        }
+      }
+
+      function clampCurrentPosition() {
+        if (!hud.style.left || hud.style.transform) return;
+        const rect = hud.getBoundingClientRect();
+        moveTo(rect.left, rect.top, false);
+      }
+
+      // Dedicated drag handle with pointer capture + keyboard arrow movement.
+      let offsetX = 0;
+      let offsetY = 0;
+
+      dragHandle.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        const rect = hud.getBoundingClientRect();
+        offsetX = e.clientX - rect.left;
+        offsetY = e.clientY - rect.top;
+        dragHandle.setPointerCapture(e.pointerId);
+        dragHandle.classList.add('dragging');
+      });
+
+      dragHandle.addEventListener('pointermove', (e) => {
+        if (!dragHandle.hasPointerCapture(e.pointerId)) return;
+        moveTo(e.clientX - offsetX, e.clientY - offsetY, false);
+      });
+
+      dragHandle.addEventListener('lostpointercapture', () => {
+        dragHandle.classList.remove('dragging');
+        const rect = hud.getBoundingClientRect();
+        moveTo(rect.left, rect.top, true);
+        announce('Token 面板位置已更新');
+      });
+
+      dragHandle.addEventListener('keydown', (e) => {
+        const step = e.shiftKey ? 40 : 16;
+        const rect = hud.getBoundingClientRect();
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          moveTo(rect.left - step, rect.top, true);
+          announce('向左移动');
+        } else if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          moveTo(rect.left + step, rect.top, true);
+          announce('向右移动');
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          moveTo(rect.left, rect.top - step, true);
+          announce('向上移动');
+        } else if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          moveTo(rect.left, rect.top + step, true);
+          announce('向下移动');
+        }
+      });
+
+      summaryBtn.addEventListener('click', () => {
+        expanded = !expanded;
+        detailsEl.hidden = !expanded;
+        summaryBtn.setAttribute('aria-expanded', String(expanded));
+        if (expanded) populateQuickTheme();
+        requestAnimationFrame(clampCurrentPosition);
+      });
+
+      root.querySelector('[data-action="native"]').addEventListener('click', () => {
+        const nativeBtn = document.querySelector(INDICATOR_SELECTOR);
+        if (nativeBtn && typeof nativeBtn.click === 'function') {
+          nativeBtn.click();
+        }
+      });
+
+      root.querySelector('[data-action="compact"]').addEventListener('click', () => {
+        compact = !compact;
+        ctx.storage.set('compact', compact);
+        hud.classList.toggle('compact', compact);
+        requestAnimationFrame(clampCurrentPosition);
+      });
+
+      root.querySelector('[data-action="reset-pos"]').addEventListener('click', () => {
+        ctx.storage.remove('pos');
+        applyDefaultPosition();
+        announce('Token 面板已重置到默认位置');
+      });
+
+      function populateQuickTheme() {
+        const tm = window.__AGYHUB_THEME__;
+        if (!tm || !Array.isArray(tm.presets)) {
+          themeRow.hidden = true;
+          return;
+        }
+        themeRow.hidden = false;
+        if (themeSelect.options.length === 0) {
+          for (const preset of tm.presets) {
+            const opt = document.createElement('option');
+            opt.value = preset.id;
+            opt.textContent = preset.label;
+            themeSelect.appendChild(opt);
+          }
+          themeSelect.addEventListener('change', () => {
+            tm.setPreset(themeSelect.value);
+          });
+        }
+        themeSelect.value = tm.getPreset();
+      }
+
+      function renderUsage(u) {
+        if (!u) {
+          hud.setAttribute('data-level', 'idle');
+          hud.style.setProperty('--level-color', '#94a3b8');
+          pctEl.textContent = 'Ctx';
+          tokEl.textContent = '等待会话';
+          compactedTag.hidden = true;
+          ringFill.setAttribute('stroke-dashoffset', RING_CIRC.toFixed(2));
+          miniFill.style.width = '0%';
+          stackedEl.hidden = true;
+          Object.values(fields).forEach((el) => { if (el) el.textContent = '—'; });
+          return;
+        }
+
+        const pct = Math.max(0, Math.min(100, Math.round(u.percent)));
+        const level = pct >= warnThreshold ? 'danger' : pct >= Math.max(50, warnThreshold - 15) ? 'warn' : 'ok';
+        const color = level === 'danger' ? '#f87171' : level === 'warn' ? '#fbbf24' : '#34d399';
+        hud.setAttribute('data-level', level);
+        hud.style.setProperty('--level-color', color);
+
+        pctEl.textContent = `${pct}%`;
+        if (u.usedTokens !== null && u.maxTokens !== null) {
+          tokEl.textContent = `${formatTokens(u.usedTokens)} / ${formatTokens(u.maxTokens)}`;
+        } else {
+          tokEl.textContent = '上下文占用';
+        }
+        compactedTag.hidden = !u.compacted;
+
+        const offset = RING_CIRC * (1 - pct / 100);
+        ringFill.setAttribute('stroke-dashoffset', offset.toFixed(2));
+        miniFill.style.width = `${pct}%`;
+
+        fields.used.textContent = u.usedTokens !== null ? `${formatTokens(u.usedTokens)} (${u.usedTokens.toLocaleString()})` : `${pct}%`;
+        fields.max.textContent = u.maxTokens !== null ? `${formatTokens(u.maxTokens)} (${u.maxTokens.toLocaleString()})` : '—';
+        fields.inst.textContent = u.instructionTokens !== null ? formatTokens(u.instructionTokens) : '—';
+        fields.conv.textContent = u.conversationTokens !== null ? formatTokens(u.conversationTokens) : '—';
+        fields.free.textContent = u.freeTokens !== null ? formatTokens(u.freeTokens) : '—';
+
+        if (u.maxTokens > 0 && u.instructionTokens !== null && u.conversationTokens !== null) {
+          stackedEl.hidden = false;
+          segInst.style.width = `${Math.min(100, (u.instructionTokens / u.maxTokens) * 100).toFixed(1)}%`;
+          segConv.style.width = `${Math.min(100, (u.conversationTokens / u.maxTokens) * 100).toFixed(1)}%`;
+        } else {
+          stackedEl.hidden = true;
+        }
+      }
+
+      function scanIndicator() {
+        const el = document.querySelector(INDICATOR_SELECTOR);
+        const parsed = parseIndicatorDOM(el);
+        if (parsed) {
+          latestUsage = parsed;
+          renderUsage(parsed);
+        } else if (!el && latestUsage) {
+          latestUsage = null;
+          renderUsage(null);
+        }
+      }
+
+      // Supplementary JSON transport tap for fallback gRPC-Web JSON mode.
+      const unsubFetch = ctx.onFetchResponse(({ text }) => {
+        if (!text || !text.includes('contextWindowUsage')) return;
+        try {
+          const parsed = JSON.parse(text);
+          const cwu = findContextWindowUsage(parsed, 0);
+          if (cwu && typeof cwu.usedTokens === 'number' && typeof cwu.maxTokens === 'number' && cwu.maxTokens > 0) {
+            const frac = Math.min(1, cwu.usedTokens / cwu.maxTokens);
+            latestUsage = {
+              percent: Math.round(frac * 100),
+              usedFraction: frac,
+              usedTokens: cwu.usedTokens,
+              maxTokens: cwu.maxTokens,
+              instructionTokens: null,
+              conversationTokens: null,
+              freeTokens: Math.max(0, cwu.maxTokens - cwu.usedTokens),
+              compacted: false,
+              source: 'fetch',
+            };
+            renderUsage(latestUsage);
+          }
+        } catch {
+          // Ignore non-JSON frames.
+        }
+      });
+
+      function findContextWindowUsage(obj, depth) {
+        if (!obj || typeof obj !== 'object' || depth > 5) return null;
+        if (obj.contextWindowUsage && typeof obj.contextWindowUsage === 'object') {
+          return obj.contextWindowUsage;
+        }
+        for (const key of Object.keys(obj)) {
+          const found = findContextWindowUsage(obj[key], depth + 1);
+          if (found) return found;
+        }
+        return null;
+      }
+
+      hud.classList.toggle('compact', compact);
+      syncColorMode();
+      renderUsage(null);
+
+      let scanScheduled = false;
+      function scheduleScan() {
+        if (scanScheduled) return;
+        scanScheduled = true;
+        requestAnimationFrame(() => {
+          scanScheduled = false;
+          scanIndicator();
+        });
+      }
+
+      const domObserver = new MutationObserver(scheduleScan);
+      const themeObserver = new MutationObserver(syncColorMode);
+      const onResize = () => clampCurrentPosition();
+      const onThemeChanged = () => {
+        syncColorMode();
+        if (expanded) populateQuickTheme();
+      };
+
+      ctx.onReady(() => {
+        restorePosition();
+        scanIndicator();
+        const rootEl = document.getElementById('root') || document.body;
+        if (rootEl) {
+          domObserver.observe(rootEl, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['aria-label', 'stroke-dashoffset'],
+          });
+        }
+        themeObserver.observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ['class', 'style', 'data-agyhub-theme'],
+        });
+      });
+
+      const pollTimer = window.setInterval(() => {
+        if (!document.hidden) scanIndicator();
+      }, 1500);
+
+      window.addEventListener('resize', onResize);
+      window.addEventListener('agyhub-ext:theme-changed', onThemeChanged);
+
+      return () => {
+        domObserver.disconnect();
+        themeObserver.disconnect();
+        window.clearInterval(pollTimer);
+        window.removeEventListener('resize', onResize);
+        window.removeEventListener('agyhub-ext:theme-changed', onThemeChanged);
+        unsubFetch();
+        overlay.destroy();
+      };
+    },
+  });
+})();

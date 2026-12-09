@@ -1,1 +1,234 @@
-/* AgyHub Node Badge Extension (populated in Step 3) */
+(() => {
+  const ext = window.__AGYHUB_EXT__;
+  if (!ext) return;
+
+  const ACCENTS = [
+    '#38bdf8', // sky
+    '#34d399', // emerald
+    '#a78bfa', // violet
+    '#fbbf24', // amber
+    '#fb7185', // rose
+    '#22d3ee', // cyan
+    '#818cf8', // indigo
+    '#2dd4bf', // teal
+  ];
+
+  function pickAccent(seed) {
+    let hash = 0;
+    const str = String(seed || 'agyhub');
+    for (let i = 0; i < str.length; i++) {
+      hash = ((hash << 5) - hash + str.charCodeAt(i)) | 0;
+    }
+    return ACCENTS[Math.abs(hash) % ACCENTS.length];
+  }
+
+  const BADGE_CSS = `
+    :host {
+      all: initial;
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    .accent-bar {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 2px;
+      background: var(--node-accent, #38bdf8);
+      z-index: 2147483000;
+      pointer-events: none;
+      opacity: 0.9;
+    }
+    .accent-bar[hidden] { display: none; }
+    .pill {
+      position: fixed;
+      z-index: 2147483001;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 9px 4px 8px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 600;
+      line-height: 1.2;
+      background: color-mix(in srgb, var(--nb-bg, #0f172a) 84%, transparent);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      border: 1px solid color-mix(in srgb, var(--node-accent, #38bdf8) 42%, var(--nb-border, rgba(148,163,184,0.2)));
+      color: var(--nb-fg, #f1f5f9);
+      box-shadow: 0 6px 20px -8px rgba(0, 0, 0, 0.45);
+      cursor: pointer;
+      appearance: none;
+      transition: opacity 160ms ease, transform 160ms ease;
+    }
+    .pill:hover {
+      opacity: 1;
+    }
+    .pill:focus-visible {
+      outline: 2px solid var(--node-accent, #38bdf8);
+      outline-offset: 2px;
+    }
+    .pill.light {
+      --nb-bg: #ffffff;
+      --nb-fg: #0f172a;
+      --nb-muted: #64748b;
+      --nb-border: rgba(100, 116, 139, 0.25);
+      box-shadow: 0 6px 18px -8px rgba(15, 23, 42, 0.2);
+    }
+    .pill.dark {
+      --nb-bg: #0f172a;
+      --nb-fg: #f1f5f9;
+      --nb-muted: #94a3b8;
+      --nb-border: rgba(148, 163, 184, 0.2);
+    }
+    .pill.minimized {
+      padding: 5px;
+      opacity: 0.72;
+    }
+    .pill.minimized .label,
+    .pill.minimized .os {
+      display: none;
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      background: var(--node-accent, #38bdf8);
+      box-shadow: 0 0 8px color-mix(in srgb, var(--node-accent, #38bdf8) 70%, transparent);
+      flex-shrink: 0;
+    }
+    .label {
+      max-width: 160px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .os {
+      font-size: 10px;
+      font-weight: 500;
+      color: var(--nb-muted, #94a3b8);
+      text-transform: lowercase;
+    }
+  `;
+
+  ext.register({
+    id: 'node-badge',
+    name: '节点标识条',
+    onInit(ctx) {
+      const node = ctx.node || {};
+      const nodeName = node.name || node.hostname || node.id || 'AgyHub Node';
+      const osText = node.os || '';
+      const position = (ctx.options && ctx.options.position) || 'top-left';
+      const updateTitle = (ctx.options && ctx.options.updateTitle) !== false;
+      const accentBar = (ctx.options && ctx.options.accentBar) !== false;
+      const accent = pickAccent(node.id || nodeName);
+      let minimized = Boolean(ctx.storage.get('minimized', false));
+
+      const titlePrefix = `[${nodeName}] `;
+      let settingTitle = false;
+
+      function ensureTitlePrefix() {
+        if (!updateTitle || settingTitle) return;
+        const cur = document.title || 'Antigravity';
+        if (!cur.startsWith(titlePrefix)) {
+          settingTitle = true;
+          try {
+            document.title = titlePrefix + cur;
+          } finally {
+            settingTitle = false;
+          }
+        }
+      }
+
+      const overlay = ctx.mountShadow({
+        css: BADGE_CSS,
+        templateHTML: `
+          <div class="accent-bar" aria-hidden="true"></div>
+          <button type="button" class="pill dark" aria-label="当前节点标识">
+            <span class="dot" aria-hidden="true"></span>
+            <span class="label"></span>
+            <span class="os"></span>
+          </button>
+        `,
+        delegatesFocus: true,
+      });
+
+      const bar = overlay.root.querySelector('.accent-bar');
+      const pill = overlay.root.querySelector('.pill');
+      const labelEl = overlay.root.querySelector('.label');
+      const osEl = overlay.root.querySelector('.os');
+
+      bar.style.setProperty('--node-accent', accent);
+      bar.hidden = !accentBar;
+      pill.style.setProperty('--node-accent', accent);
+      labelEl.textContent = nodeName;
+      osEl.textContent = osText;
+      osEl.hidden = !osText;
+
+      const metaDetails = [
+        `节点: ${nodeName}`,
+        node.hostname ? `主机: ${node.hostname}` : '',
+        node.os ? `系统: ${node.os}${node.arch ? '/' + node.arch : ''}` : '',
+        node.accessMode ? `模式: ${node.accessMode}` : '',
+        '点击可折叠/展开徽章',
+      ].filter(Boolean).join('\n');
+      pill.title = metaDetails;
+      pill.setAttribute('aria-label', `当前节点 ${nodeName}${osText ? ' ' + osText : ''}，点击折叠或展开`);
+
+      if (position === 'top-right') {
+        pill.style.top = '10px';
+        pill.style.right = '210px';
+      } else if (position === 'bottom-left') {
+        pill.style.bottom = '12px';
+        pill.style.left = '12px';
+      } else {
+        pill.style.top = '10px';
+        pill.style.left = '12px';
+      }
+
+      pill.classList.toggle('minimized', minimized);
+      pill.addEventListener('click', () => {
+        minimized = !minimized;
+        ctx.storage.set('minimized', minimized);
+        pill.classList.toggle('minimized', minimized);
+      });
+
+      function syncColorMode() {
+        const html = document.documentElement;
+        const cs = html.style.colorScheme || window.getComputedStyle(html).colorScheme || '';
+        const isLight = html.getAttribute('data-agyhub-theme') === 'soft-light' ||
+          (cs.includes('light') && !cs.includes('dark') && !html.classList.contains('dark'));
+        pill.classList.toggle('light', isLight);
+        pill.classList.toggle('dark', !isLight);
+      }
+
+      syncColorMode();
+      ensureTitlePrefix();
+
+      let titleObserver = null;
+      const themeObserver = new MutationObserver(syncColorMode);
+
+      ctx.onReady(() => {
+        ensureTitlePrefix();
+        const titleEl = document.querySelector('title');
+        if (updateTitle && titleEl) {
+          titleObserver = new MutationObserver(ensureTitlePrefix);
+          titleObserver.observe(titleEl, { childList: true, characterData: true, subtree: true });
+        }
+        themeObserver.observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ['class', 'style', 'data-agyhub-theme'],
+        });
+      });
+
+      window.addEventListener('agyhub-ext:theme-changed', syncColorMode);
+
+      return () => {
+        if (titleObserver) titleObserver.disconnect();
+        themeObserver.disconnect();
+        window.removeEventListener('agyhub-ext:theme-changed', syncColorMode);
+        overlay.destroy();
+      };
+    },
+  });
+})();
