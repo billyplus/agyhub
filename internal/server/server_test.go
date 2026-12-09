@@ -594,3 +594,138 @@ func TestReverseTunnelEndToEndHTTPAndWebSocket(t *testing.T) {
 		t.Fatalf("expected persisted tunnelPort %d in SQLite, got %+v", node.TunnelPort, saved)
 	}
 }
+
+func TestExtensionsConfigPersistenceAndSync(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewSQLiteStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	hub, err := NewHub(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { hub.Close() })
+
+	auth := NewAuthManager("agent-secret", "")
+	srv := httptest.NewServer(NewHandler(hub, auth, ServerInfo{Version: "test", Mode: "server"}, nil))
+	defer srv.Close()
+
+	// Connect an agent and verify it receives initial sync_extensions upon register.
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/agent"
+	agentConn, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{
+		"Authorization": {"Bearer agent-secret"},
+	})
+	if err != nil {
+		t.Fatalf("agent dial failed: %v", err)
+	}
+	defer agentConn.Close()
+
+	syncedCh := make(chan protocol.ExtensionsConfig, 4)
+	go func() {
+		for {
+			_, data, err := agentConn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var msg protocol.Message
+			if err := json.Unmarshal(data, &msg); err != nil {
+				continue
+			}
+			if msg.Type == protocol.MsgSyncExtensions {
+				var cfg protocol.ExtensionsConfig
+				if err := json.Unmarshal(msg.Payload, &cfg); err == nil {
+					syncedCh <- cfg
+				}
+			}
+		}
+	}()
+
+	regMsg, _ := protocol.EncodeMessage(protocol.MsgRegister, "", protocol.RegisterPayload{
+		Node: protocol.NodeInfo{
+			ID:       "node-ext-1",
+			Name:     "Ext-Node",
+			Hostname: "ext-host",
+			OS:       "linux",
+			Arch:     "amd64",
+			Status:   protocol.StatusRunning,
+		},
+	})
+	if err := agentConn.WriteJSON(regMsg); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case initialCfg := <-syncedCh:
+		if !initialCfg.Enabled || initialCfg.Plugins[protocol.PluginTheme].Options["preset"] != "default" {
+			t.Fatalf("unexpected initial synced extensions config: %+v", initialCfg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial sync_extensions push after register")
+	}
+
+	// Update config via PUT /api/extensions and verify agent receives the update and SQLite persists it.
+	updatePayload := `{
+		"enabled": true,
+		"plugins": {
+			"theme": {"enabled": true, "options": {"preset": "nord", "fontScale": 105}},
+			"token-hud": {"enabled": true, "options": {"position": "top-center", "warnThreshold": 75, "compact": true}},
+			"node-badge": {"enabled": false, "options": {"position": "top-left", "updateTitle": false, "accentBar": false}}
+		}
+	}`
+	req, _ := http.NewRequest(http.MethodPut, srv.URL+"/api/extensions", bytes.NewBufferString(updatePayload))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var putBody struct {
+		OK     bool                      `json:"ok"`
+		Config protocol.ExtensionsConfig `json:"config"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&putBody); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !putBody.OK {
+		t.Fatalf("expected 200 ok from PUT /api/extensions, got status=%d body=%+v", resp.StatusCode, putBody)
+	}
+	if putBody.Config.Plugins[protocol.PluginTheme].Options["preset"] != "nord" {
+		t.Fatalf("expected theme preset nord, got %+v", putBody.Config)
+	}
+
+	select {
+	case pushedCfg := <-syncedCh:
+		if pushedCfg.Version != putBody.Config.Version || pushedCfg.Plugins[protocol.PluginTheme].Options["preset"] != "nord" {
+			t.Fatalf("unexpected pushed config: %+v", pushedCfg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for updated sync_extensions push to agent")
+	}
+
+	// Verify GET /api/extensions and SQLite reload after creating a new Hub instance.
+	getResp, err := http.Get(srv.URL + "/api/extensions")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var getBody struct {
+		Config protocol.ExtensionsConfig `json:"config"`
+	}
+	_ = json.NewDecoder(getResp.Body).Decode(&getBody)
+	_ = getResp.Body.Close()
+	if getBody.Config.Version != putBody.Config.Version {
+		t.Fatalf("GET /api/extensions version mismatch: got %s want %s", getBody.Config.Version, putBody.Config.Version)
+	}
+
+	hub2, err := NewHub(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hub2.Close()
+	reloaded := hub2.GetExtensionsConfig()
+	if reloaded.Version != putBody.Config.Version || reloaded.Plugins[protocol.PluginNodeBadge].Enabled {
+		t.Fatalf("expected reloaded extensions config from SQLite to match saved state, got %+v", reloaded)
+	}
+}

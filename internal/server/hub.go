@@ -68,6 +68,8 @@ type Hub struct {
 	uiSubs    map[*uiClient]struct{}
 	store     NodeStore
 	audit     AuditStore
+	extStore  ExtensionsStore
+	extCfg    protocol.ExtensionsConfig
 	tunnels   *TunnelManager
 	persistMu sync.Mutex
 	persistWG sync.WaitGroup
@@ -80,9 +82,18 @@ func NewHub(store NodeStore, tunnelCfg ...TunnelConfig) (*Hub, error) {
 		pending: make(map[string]chan protocol.CommandResultPayload),
 		uiSubs:  make(map[*uiClient]struct{}),
 		store:   store,
+		extCfg:  protocol.DefaultExtensionsConfig(),
 	}
 	if as, ok := store.(AuditStore); ok {
 		h.audit = as
+	}
+	if es, ok := store.(ExtensionsStore); ok {
+		h.extStore = es
+		if loaded, found, err := es.LoadExtensionsConfig(); err != nil {
+			log.Printf("[server] warning: load extensions config failed: %v", err)
+		} else if found {
+			h.extCfg = protocol.NormalizeExtensionsConfig(loaded)
+		}
 	}
 	var saved []protocol.NodeInfo
 	if store != nil {
@@ -344,6 +355,62 @@ func (h *Hub) ListAudit(limit int, nodeID string) ([]AuditLogEntry, error) {
 		return nil, nil
 	}
 	return h.audit.ListAudit(limit, nodeID)
+}
+
+// GetExtensionsConfig returns a deep copy of the current global extensions configuration.
+func (h *Hub) GetExtensionsConfig() protocol.ExtensionsConfig {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.extCfg.Clone()
+}
+
+// UpdateExtensionsConfig validates, persists, and pushes updated extensions config to all online agents and UI clients.
+func (h *Hub) UpdateExtensionsConfig(cfg protocol.ExtensionsConfig) (protocol.ExtensionsConfig, error) {
+	normalized := protocol.NormalizeExtensionsConfig(cfg)
+	if h.extStore != nil {
+		if err := h.extStore.SaveExtensionsConfig(normalized); err != nil {
+			return protocol.ExtensionsConfig{}, err
+		}
+	}
+
+	h.mu.Lock()
+	h.extCfg = normalized
+	conns := make([]*agentConn, 0, len(h.nodes))
+	for _, entry := range h.nodes {
+		if entry.info.Online && entry.conn != nil {
+			conns = append(conns, entry.conn)
+		}
+	}
+	h.mu.Unlock()
+
+	if msg, err := protocol.EncodeMessage(protocol.MsgSyncExtensions, "", normalized); err == nil {
+		for _, ac := range conns {
+			go func(c *agentConn) {
+				_ = c.send(msg)
+			}(ac)
+		}
+	}
+
+	cfgCopy := normalized.Clone()
+	h.broadcastUI(protocol.UIEvent{
+		Type:       protocol.EventExtensionsUpdated,
+		Extensions: &cfgCopy,
+	})
+	return normalized.Clone(), nil
+}
+
+func (h *Hub) pushExtensionsToAgent(ac *agentConn) {
+	if ac == nil {
+		return
+	}
+	cfg := h.GetExtensionsConfig()
+	msg, err := protocol.EncodeMessage(protocol.MsgSyncExtensions, "", cfg)
+	if err != nil {
+		return
+	}
+	go func() {
+		_ = ac.send(msg)
+	}()
 }
 
 // SendCommand dispatches an RPC command to an online node and waits for its response.
@@ -632,6 +699,7 @@ func (h *Hub) registerAgent(ac *agentConn, info protocol.NodeInfo, hubToken stri
 	}
 
 	log.Printf("[server] agent connected: %s (%s, %s/%s)", info.Name, info.ID, info.OS, info.Arch)
+	h.pushExtensionsToAgent(ac)
 	h.persistAsync(snapshot)
 	h.RecordAudit(AuditLogEntry{
 		Actor:    "agent",

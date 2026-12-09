@@ -271,6 +271,41 @@ func NewHandler(hub *Hub, auth *AuthManager, info ServerInfo, uiFS fs.FS) http.H
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "node": res.Node})
 	}))
 
+	mux.HandleFunc("GET /api/extensions", auth.RequireUIAuth(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"config": hub.GetExtensionsConfig(),
+		})
+	}))
+
+	mux.HandleFunc("PUT /api/extensions", auth.RequireUIAuth(func(w http.ResponseWriter, r *http.Request) {
+		var body protocol.ExtensionsConfig
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+			return
+		}
+		updated, err := hub.UpdateExtensionsConfig(body)
+		if err != nil {
+			hub.RecordAudit(AuditLogEntry{
+				Actor:  "ui:" + clientIP(r),
+				Action: "extensions.update",
+				OK:     false,
+				Detail: err.Error(),
+			})
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		hub.RecordAudit(AuditLogEntry{
+			Actor:  "ui:" + clientIP(r),
+			Action: "extensions.update",
+			OK:     true,
+			Detail: fmt.Sprintf("enabled=%v version=%s", updated.Enabled, updated.Version),
+		})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":     true,
+			"config": updated,
+		})
+	}))
+
 	mux.HandleFunc("GET /api/audit", auth.RequireUIAuth(func(w http.ResponseWriter, r *http.Request) {
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 		nodeID := r.URL.Query().Get("nodeId")

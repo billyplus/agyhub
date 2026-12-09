@@ -31,8 +31,9 @@ const (
 	MsgHeartbeat     = "heartbeat"
 	MsgStatus        = "status"
 	MsgLog           = "log"
-	MsgCommand       = "command"
-	MsgCommandResult = "command_result"
+	MsgCommand        = "command"
+	MsgCommandResult  = "command_result"
+	MsgSyncExtensions = "sync_extensions"
 )
 
 // Agent command actions issued by the Server.
@@ -50,8 +51,9 @@ const (
 const (
 	EventNodesSnapshot = "nodes_snapshot"
 	EventNodeUpdated   = "node_updated"
-	EventNodeRemoved   = "node_removed"
-	EventNodeLog       = "node_log"
+	EventNodeRemoved       = "node_removed"
+	EventNodeLog           = "node_log"
+	EventExtensionsUpdated = "extensions_updated"
 )
 
 // NodeInfo holds public metadata and current status for a managed host node.
@@ -147,11 +149,12 @@ type CommandResultPayload struct {
 
 // UIEvent is broadcast from the Server to connected Web UI clients.
 type UIEvent struct {
-	Type   string     `json:"type"`
-	NodeID string     `json:"nodeId,omitempty"`
-	Node   *NodeInfo  `json:"node,omitempty"`
-	Nodes  []NodeInfo `json:"nodes,omitempty"`
-	Log    *LogEntry  `json:"log,omitempty"`
+	Type       string            `json:"type"`
+	NodeID     string            `json:"nodeId,omitempty"`
+	Node       *NodeInfo         `json:"node,omitempty"`
+	Nodes      []NodeInfo        `json:"nodes,omitempty"`
+	Log        *LogEntry         `json:"log,omitempty"`
+	Extensions *ExtensionsConfig `json:"extensions,omitempty"`
 }
 
 // EncodeMessage marshals a typed payload into a WebSocket Message envelope.

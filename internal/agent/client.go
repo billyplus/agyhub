@@ -35,6 +35,7 @@ type Client struct {
 	name         string
 	proxyHost    string
 	accessMode   protocol.AccessMode
+	extCfg       protocol.ExtensionsConfig
 	onConnChange func(connected bool, err error)
 
 	writeMu sync.Mutex
@@ -86,6 +87,7 @@ func NewClient(cfg config.AgentConfig, buildCmd ...supervisor.CommandBuilder) (*
 		name:       name,
 		proxyHost:  proxyHost,
 		accessMode: accessMode,
+		extCfg:     protocol.DefaultExtensionsConfig(),
 		proxy:      proxy.New(cfg.ProxyBind, cfg.ProxyPort, cfg.HubPort),
 	}
 
@@ -110,6 +112,13 @@ func NewClient(cfg config.AgentConfig, buildCmd ...supervisor.CommandBuilder) (*
 // NodeID returns the agent's stable node identifier.
 func (c *Client) NodeID() string {
 	return c.nodeID
+}
+
+// ExtensionsConfig returns the latest extensions configuration synced from the Server.
+func (c *Client) ExtensionsConfig() protocol.ExtensionsConfig {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.extCfg.Clone()
 }
 
 // SetOnConnectionChange registers an optional callback invoked when the agent
@@ -267,8 +276,17 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 		if err := json.Unmarshal(data, &msg); err != nil {
 			continue
 		}
-		if msg.Type == protocol.MsgCommand {
+		switch msg.Type {
+		case protocol.MsgCommand:
 			go c.handleCommand(connCtx, msg)
+		case protocol.MsgSyncExtensions:
+			var extCfg protocol.ExtensionsConfig
+			if err := json.Unmarshal(msg.Payload, &extCfg); err == nil {
+				normalized := protocol.NormalizeExtensionsConfig(extCfg)
+				c.mu.Lock()
+				c.extCfg = normalized
+				c.mu.Unlock()
+			}
 		}
 	}
 }

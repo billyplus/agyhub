@@ -414,6 +414,46 @@ func (s *SQLiteStore) ListAudit(limit int, nodeID string) ([]AuditLogEntry, erro
 	return out, rows.Err()
 }
 
+// LoadExtensionsConfig loads the persisted page extensions configuration from the meta table.
+func (s *SQLiteStore) LoadExtensionsConfig() (protocol.ExtensionsConfig, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return protocol.ExtensionsConfig{}, false, nil
+	}
+	var raw string
+	err := s.db.QueryRow(`SELECT value FROM meta WHERE key = 'extensions_config'`).Scan(&raw)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return protocol.ExtensionsConfig{}, false, nil
+		}
+		return protocol.ExtensionsConfig{}, false, err
+	}
+	var cfg protocol.ExtensionsConfig
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		return protocol.ExtensionsConfig{}, false, err
+	}
+	return protocol.NormalizeExtensionsConfig(cfg), true, nil
+}
+
+// SaveExtensionsConfig persists the global page extensions configuration in the meta table.
+func (s *SQLiteStore) SaveExtensionsConfig(cfg protocol.ExtensionsConfig) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil
+	}
+	b, err := json.Marshal(protocol.NormalizeExtensionsConfig(cfg))
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(
+		`INSERT OR REPLACE INTO meta (key, value) VALUES ('extensions_config', ?)`,
+		string(b),
+	)
+	return err
+}
+
 func boolToInt(v bool) int {
 	if v {
 		return 1

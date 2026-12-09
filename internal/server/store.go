@@ -35,6 +35,12 @@ type AuditStore interface {
 	ListAudit(limit int, nodeID string) ([]AuditLogEntry, error)
 }
 
+// ExtensionsStore persists the global AgyHub page extensions configuration.
+type ExtensionsStore interface {
+	LoadExtensionsConfig() (protocol.ExtensionsConfig, bool, error)
+	SaveExtensionsConfig(cfg protocol.ExtensionsConfig) error
+}
+
 // JSONStore persists node metadata to a JSON file using atomic temp-file writes.
 type JSONStore struct {
 	mu   sync.Mutex
