@@ -19,6 +19,7 @@ import (
 	"agyhub/internal/agent/proxy"
 	"agyhub/internal/agent/supervisor"
 	"agyhub/internal/config"
+	"agyhub/internal/extensions"
 	"agyhub/internal/protocol"
 	"agyhub/internal/tunnel"
 )
@@ -106,7 +107,22 @@ func NewClient(cfg config.AgentConfig, buildCmd ...supervisor.CommandBuilder) (*
 		},
 	})
 
+	c.syncProxyMeta()
 	return c, nil
+}
+
+func (c *Client) syncProxyMeta() {
+	c.mu.RLock()
+	meta := extensions.NodeMeta{
+		ID:         c.nodeID,
+		Name:       c.name,
+		Hostname:   c.hostname,
+		OS:         runtime.GOOS,
+		Arch:       runtime.GOARCH,
+		AccessMode: string(c.accessMode),
+	}
+	c.mu.RUnlock()
+	c.proxy.SetNodeMeta(meta)
 }
 
 // NodeID returns the agent's stable node identifier.
@@ -286,6 +302,7 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 				c.mu.Lock()
 				c.extCfg = normalized
 				c.mu.Unlock()
+				c.proxy.SetExtensionsConfig(normalized)
 			}
 		}
 	}
@@ -401,6 +418,7 @@ func (c *Client) applyConfigPatch(ctx context.Context, patch protocol.NodeConfig
 		}
 	}
 	c.mu.Unlock()
+	c.syncProxyMeta()
 
 	snap := c.supervisor.UpdateConfig(patch)
 

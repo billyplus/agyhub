@@ -1,7 +1,10 @@
 package proxy
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -15,6 +18,9 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"agyhub/internal/extensions"
+	"agyhub/internal/protocol"
 )
 
 func TestLANProxyHTTPAndWebSocket(t *testing.T) {
@@ -207,5 +213,172 @@ func TestLANProxyHTTPAndWebSocket(t *testing.T) {
 	_ = tsResp.Body.Close()
 	if tsResp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 for loopback forwarded host, got %d", tsResp.StatusCode)
+	}
+}
+
+func TestLANProxyExtensionInjectionAndAssets(t *testing.T) {
+	const sampleHTML = `<!doctype html><html><head><title>Antigravity</title></head><body><div id="root"></div><script src="/main.js"></script></body></html>`
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, sampleHTML)
+		case "/gzipped":
+			// Simulate an upstream that always returns gzipped HTML even if Accept-Encoding was stripped.
+			var buf bytes.Buffer
+			gz := gzip.NewWriter(&buf)
+			_, _ = gz.Write([]byte(sampleHTML))
+			_ = gz.Close()
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = w.Write(buf.Bytes())
+		case "/api/data":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"ok":true}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	u, _ := url.Parse(upstream.URL)
+	_, portStr, _ := net.SplitHostPort(u.Host)
+	hubPort, _ := strconv.Atoi(portStr)
+
+	p := New("127.0.0.1", 0, hubPort)
+	p.SetNodeMeta(extensions.NodeMeta{
+		ID:       "node-demo",
+		Name:     "Workstation-01",
+		Hostname: "ws01",
+		OS:       "linux",
+		Arch:     "amd64",
+	})
+	if err := p.Start(); err != nil {
+		t.Fatalf("proxy Start failed: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = p.Stop(ctx)
+	}()
+
+	base := fmt.Sprintf("http://127.0.0.1:%d", p.ListenPort())
+
+	// 1. Unauthenticated access to /_agyhub/ext/* must return 401.
+	unauthExt, err := http.Get(base + "/_agyhub/ext/config.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = unauthExt.Body.Close()
+	if unauthExt.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated ext config, got %d", unauthExt.StatusCode)
+	}
+
+	// Authenticate via one-time ticket.
+	ticket, err := p.IssueTicket()
+	if err != nil {
+		t.Fatal(err)
+	}
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	authResp, err := client.Get(base + ProxyAuthPath + "?ticket=" + url.QueryEscape(ticket))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyBytes, _ := io.ReadAll(authResp.Body)
+	_ = authResp.Body.Close()
+	body := string(bodyBytes)
+
+	// 2. Redirect target "/" should be HTML-injected with bootstrap, runtime.js, and node meta.
+	if authResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on injected index, got %d", authResp.StatusCode)
+	}
+	if !strings.Contains(body, `id="agyhub-ext-bootstrap"`) || !strings.Contains(body, "Workstation-01") || !strings.Contains(body, "/_agyhub/ext/runtime.js") {
+		t.Fatalf("expected injected extensions in /, got: %s", body)
+	}
+
+	// 3. Upstream gzipped HTML must be transparently decompressed & injected.
+	gzResp, err := client.Get(base + "/gzipped")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gzBodyBytes, _ := io.ReadAll(gzResp.Body)
+	_ = gzResp.Body.Close()
+	if gzResp.Header.Get("Content-Encoding") != "" {
+		t.Fatalf("expected Content-Encoding cleared after HTML injection, got %q", gzResp.Header.Get("Content-Encoding"))
+	}
+	if !strings.Contains(string(gzBodyBytes), `id="agyhub-ext-bootstrap"`) {
+		t.Fatalf("expected injected extensions in gzipped HTML, got: %s", string(gzBodyBytes))
+	}
+
+	// 4. Safe mode query parameter must skip HTML injection completely.
+	safeResp, err := client.Get(base + "/?agyhub_safe_mode=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	safeBody, _ := io.ReadAll(safeResp.Body)
+	_ = safeResp.Body.Close()
+	if string(safeBody) != sampleHTML {
+		t.Fatalf("expected untouched HTML in safe mode, got: %s", string(safeBody))
+	}
+
+	// 5. Non-HTML responses must pass through untouched.
+	apiResp, err := client.Get(base + "/api/data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	apiBody, _ := io.ReadAll(apiResp.Body)
+	_ = apiResp.Body.Close()
+	if string(apiBody) != `{"ok":true}` {
+		t.Fatalf("expected untouched JSON API response, got: %s", string(apiBody))
+	}
+
+	// 6. Authenticated /_agyhub/ext/config.json & runtime.js work; path traversal returns 404.
+	cfgResp, err := client.Get(base + "/_agyhub/ext/config.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var boot extensions.BootstrapPayload
+	if err := json.NewDecoder(cfgResp.Body).Decode(&boot); err != nil {
+		t.Fatal(err)
+	}
+	_ = cfgResp.Body.Close()
+	if boot.Node.Name != "Workstation-01" || !boot.Config.Enabled {
+		t.Fatalf("unexpected ext config payload: %+v", boot)
+	}
+
+	rtResp, err := client.Get(base + "/_agyhub/ext/runtime.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rtBody, _ := io.ReadAll(rtResp.Body)
+	_ = rtResp.Body.Close()
+	if rtResp.StatusCode != http.StatusOK || !strings.Contains(rtResp.Header.Get("Content-Type"), "javascript") || !strings.Contains(string(rtBody), "__AGYHUB_EXT__") {
+		t.Fatalf("unexpected runtime.js response: status=%d ct=%q", rtResp.StatusCode, rtResp.Header.Get("Content-Type"))
+	}
+
+	travResp, err := client.Get(base + "/_agyhub/ext/..%2Fembed.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = travResp.Body.Close()
+	if travResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for traversal path, got %d", travResp.StatusCode)
+	}
+
+	// 7. Disabling extensions skips injection dynamically without restarting proxy.
+	disabledCfg := protocol.DefaultExtensionsConfig()
+	disabledCfg.Enabled = false
+	p.SetExtensionsConfig(disabledCfg)
+
+	offResp, err := client.Get(base + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	offBody, _ := io.ReadAll(offResp.Body)
+	_ = offResp.Body.Close()
+	if string(offBody) != sampleHTML {
+		t.Fatalf("expected untouched HTML when extensions disabled, got: %s", string(offBody))
 	}
 }

@@ -1,33 +1,44 @@
 package proxy
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"agyhub/internal/extensions"
+	"agyhub/internal/protocol"
 )
 
 const (
 	// ProxyAuthPath is the one-time ticket verification endpoint on the reverse proxy.
 	ProxyAuthPath = "/_agyhub/auth"
+	// ProxyExtPrefix is the authenticated virtual namespace for AgyHub page extensions.
+	ProxyExtPrefix = "/_agyhub/ext/"
 
 	proxySessionCookieName = "agyhub_proxy_session"
 	proxyTicketTTL         = 60 * time.Second
 	proxySessionTTL        = 4 * time.Hour
 	maxPendingProxyTickets = 256
+	maxInjectHTMLBytes     = 2 << 20 // 2 MiB safety cap for HTML injection
 )
 
 // LANProxy exposes a local agy --hub (bound to 127.0.0.1:<hubPort>) over HTTP/WebSocket
@@ -43,6 +54,10 @@ type LANProxy struct {
 	secret   []byte
 	ticketMu sync.Mutex
 	tickets  map[string]time.Time
+
+	extMu    sync.RWMutex
+	extCfg   protocol.ExtensionsConfig
+	nodeMeta extensions.NodeMeta
 }
 
 // New creates a LANProxy configured to listen on bind:port and forward to 127.0.0.1:hubPort.
@@ -63,9 +78,38 @@ func New(bind string, port, hubPort int) *LANProxy {
 		port:    port,
 		secret:  secret,
 		tickets: make(map[string]time.Time),
+		extCfg:  protocol.DefaultExtensionsConfig(),
 	}
 	p.hubPort.Store(int64(hubPort))
 	return p
+}
+
+// SetExtensionsConfig updates the active page extensions configuration used for HTML injection.
+func (p *LANProxy) SetExtensionsConfig(cfg protocol.ExtensionsConfig) {
+	normalized := protocol.NormalizeExtensionsConfig(cfg)
+	p.extMu.Lock()
+	p.extCfg = normalized
+	p.extMu.Unlock()
+}
+
+// ExtensionsConfig returns a deep copy of the active page extensions configuration.
+func (p *LANProxy) ExtensionsConfig() protocol.ExtensionsConfig {
+	p.extMu.RLock()
+	defer p.extMu.RUnlock()
+	return p.extCfg.Clone()
+}
+
+// SetNodeMeta updates the node metadata exposed to injected page extensions.
+func (p *LANProxy) SetNodeMeta(meta extensions.NodeMeta) {
+	p.extMu.Lock()
+	p.nodeMeta = meta
+	p.extMu.Unlock()
+}
+
+func (p *LANProxy) extensionsSnapshot() (protocol.ExtensionsConfig, extensions.NodeMeta) {
+	p.extMu.RLock()
+	defer p.extMu.RUnlock()
+	return p.extCfg.Clone(), p.nodeMeta
 }
 
 // IssueTicket generates a single-use short-lived ticket for authenticating a browser session
@@ -153,6 +197,15 @@ func (p *LANProxy) newReverseProxy() *httputil.ReverseProxy {
 					req.Header.Set("Origin", fmt.Sprintf("%s://%s", scheme, localOriginHost))
 				}
 			}
+
+			// Ask upstream for uncompressed HTML when extension injection is active so
+			// ModifyResponse can rewrite index.html without extra decompress/recompress work.
+			if p.shouldPrepareHTMLInjection(req) {
+				req.Header.Del("Accept-Encoding")
+			}
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			return p.maybeInjectExtensions(resp)
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if errors.Is(err, context.Canceled) {
@@ -182,9 +235,194 @@ func (p *LANProxy) handler() http.Handler {
 			http.Error(w, "AgyHub proxy: authentication required. Open this node from the AgyHub console.", http.StatusUnauthorized)
 			return
 		}
+		if strings.HasPrefix(r.URL.Path, ProxyExtPrefix) {
+			p.handleExtensionAsset(w, r)
+			return
+		}
 		stripProxySessionCookie(r)
 		rp.ServeHTTP(w, r)
 	})
+}
+
+func isSafeModeRequest(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	v := strings.TrimSpace(r.URL.Query().Get("agyhub_safe_mode"))
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
+func (p *LANProxy) shouldPrepareHTMLInjection(r *http.Request) bool {
+	if r == nil || r.Method != http.MethodGet || isSafeModeRequest(r) {
+		return false
+	}
+	cfg, _ := p.extensionsSnapshot()
+	if !cfg.Enabled {
+		return false
+	}
+	accept := strings.ToLower(r.Header.Get("Accept"))
+	return strings.Contains(accept, "text/html") || r.URL.Path == "/" || r.URL.Path == "/index.html"
+}
+
+func (p *LANProxy) maybeInjectExtensions(resp *http.Response) error {
+	if resp == nil || resp.Request == nil || resp.Body == nil {
+		return nil
+	}
+	if resp.Request.Method != http.MethodGet || resp.StatusCode != http.StatusOK || isSafeModeRequest(resp.Request) {
+		return nil
+	}
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if !strings.Contains(ct, "text/html") {
+		return nil
+	}
+	cfg, meta := p.extensionsSnapshot()
+	if !cfg.Enabled {
+		return nil
+	}
+
+	enc := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+	if enc != "" && enc != "identity" && enc != "gzip" {
+		return nil
+	}
+
+	origBody := resp.Body
+	var reader io.Reader = origBody
+	var gzReader *gzip.Reader
+	if enc == "gzip" {
+		gr, err := gzip.NewReader(origBody)
+		if err != nil {
+			return nil
+		}
+		gzReader = gr
+		reader = gr
+	}
+
+	limited, err := io.ReadAll(io.LimitReader(reader, maxInjectHTMLBytes+1))
+	if err != nil {
+		if gzReader != nil {
+			_ = gzReader.Close()
+		}
+		return err
+	}
+	if len(limited) > maxInjectHTMLBytes {
+		// Document exceeds safety cap; stream it through untouched.
+		if gzReader != nil {
+			resp.Body = struct {
+				io.Reader
+				io.Closer
+			}{
+				Reader: io.MultiReader(bytes.NewReader(limited), gzReader),
+				Closer: closeFuncs(gzReader.Close, origBody.Close),
+			}
+			resp.Header.Del("Content-Encoding")
+			resp.Header.Del("Content-Length")
+			resp.ContentLength = -1
+		} else {
+			resp.Body = struct {
+				io.Reader
+				io.Closer
+			}{
+				Reader: io.MultiReader(bytes.NewReader(limited), origBody),
+				Closer: origBody,
+			}
+		}
+		return nil
+	}
+
+	if gzReader != nil {
+		_ = gzReader.Close()
+	}
+	_ = origBody.Close()
+
+	injected := extensions.InjectHTML(limited, cfg, meta)
+	resp.Body = io.NopCloser(bytes.NewReader(injected))
+	resp.ContentLength = int64(len(injected))
+	resp.Header.Set("Content-Length", strconv.Itoa(len(injected)))
+	resp.Header.Del("Content-Encoding")
+	resp.Header.Del("ETag")
+	resp.Header.Set("Cache-Control", "no-cache, no-store, must-revalidate")
+	return nil
+}
+
+type multiCloser []func() error
+
+func (mc multiCloser) Close() error {
+	var firstErr error
+	for _, fn := range mc {
+		if err := fn(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func closeFuncs(fns ...func() error) io.Closer {
+	return multiCloser(fns)
+}
+
+func (p *LANProxy) handleExtensionAsset(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	rel := strings.TrimPrefix(r.URL.Path, ProxyExtPrefix)
+	if rel == "config.json" {
+		cfg, meta := p.extensionsSnapshot()
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(extensions.BootstrapPayload{
+			Config: cfg,
+			Node:   meta,
+		})
+		return
+	}
+
+	clean := strings.TrimPrefix(path.Clean("/"+rel), "/")
+	if clean == "" || clean == "." || strings.Contains(clean, "..") {
+		http.NotFound(w, r)
+		return
+	}
+
+	fsys := extensions.AssetsFS()
+	f, err := fsys.Open(clean)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil || info.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+
+	switch {
+	case strings.HasSuffix(clean, ".js"):
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	case strings.HasSuffix(clean, ".css"):
+		w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	case strings.HasSuffix(clean, ".json"):
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	default:
+		w.Header().Set("Content-Type", "application/octet-stream")
+	}
+	w.Header().Set("Cache-Control", "no-cache")
+
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	_, _ = io.Copy(w, f)
 }
 
 func (p *LANProxy) handleAuth(w http.ResponseWriter, r *http.Request) {

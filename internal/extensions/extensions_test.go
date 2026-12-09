@@ -1,0 +1,65 @@
+package extensions
+
+import (
+	"strings"
+	"testing"
+
+	"agyhub/internal/protocol"
+)
+
+func TestInjectHTML(t *testing.T) {
+	raw := []byte(`<!doctype html><html><head><title>Antigravity</title></head><body><div id="root"></div></body></html>`)
+	meta := NodeMeta{
+		ID:       "node-1",
+		Name:     `NAS </script><script>alert(1)</script>`,
+		Hostname: "nas-box",
+		OS:       "linux",
+		Arch:     "amd64",
+	}
+
+	cfg := protocol.DefaultExtensionsConfig()
+	injected := InjectHTML(raw, cfg, meta)
+	s := string(injected)
+
+	if !strings.Contains(s, `id="agyhub-ext-bootstrap"`) {
+		t.Fatalf("expected bootstrap script tag in injected HTML: %s", s)
+	}
+	if !strings.Contains(s, `/_agyhub/ext/runtime.js?v=`) {
+		t.Fatalf("expected runtime.js script tag in injected HTML: %s", s)
+	}
+	if strings.Contains(s, `</script><script>alert(1)`) {
+		t.Fatalf("expected </script> breakout sequence to be JSON-escaped, got: %s", s)
+	}
+	// Verify injection occurs before </head>.
+	headClose := strings.Index(s, "</head>")
+	bootIdx := strings.Index(s, `id="agyhub-ext-bootstrap"`)
+	if headClose < 0 || bootIdx < 0 || bootIdx > headClose {
+		t.Fatalf("expected injection before </head>, headClose=%d bootIdx=%d", headClose, bootIdx)
+	}
+
+	// Idempotent: injecting twice produces identical output.
+	again := InjectHTML(injected, cfg, meta)
+	if string(again) != s {
+		t.Fatal("InjectHTML must be idempotent")
+	}
+
+	// Master switch disabled skips injection.
+	disabled := cfg.Clone()
+	disabled.Enabled = false
+	if out := InjectHTML(raw, disabled, meta); string(out) != string(raw) {
+		t.Fatalf("expected untouched HTML when extensions disabled, got: %s", string(out))
+	}
+
+	// Disabling individual plugins omits their script tags.
+	partial := cfg.Clone()
+	p := partial.Plugins[protocol.PluginTheme]
+	p.Enabled = false
+	partial.Plugins[protocol.PluginTheme] = p
+	outPartial := string(InjectHTML(raw, partial, meta))
+	if strings.Contains(outPartial, `/_agyhub/ext/plugins/theme/`) {
+		t.Fatalf("expected disabled theme plugin assets to be omitted, got: %s", outPartial)
+	}
+	if !strings.Contains(outPartial, `/_agyhub/ext/plugins/token-hud/index.js`) {
+		t.Fatalf("expected enabled token-hud plugin asset to remain, got: %s", outPartial)
+	}
+}
