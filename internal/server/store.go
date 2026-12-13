@@ -52,7 +52,7 @@ func NewJSONStore(dataDir string) (*JSONStore, error) {
 	if dataDir == "" {
 		dataDir = "data"
 	}
-	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, err
 	}
 	return &JSONStore{
@@ -94,7 +94,7 @@ func (s *JSONStore) SaveAll(nodes []protocol.NodeInfo) error {
 	defer s.mu.Unlock()
 
 	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	b, err := json.MarshalIndent(nodes, "", "  ")
@@ -107,6 +107,11 @@ func (s *JSONStore) SaveAll(nodes []protocol.NodeInfo) error {
 		return err
 	}
 	tmpPath := tmpFile.Name()
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
 	if _, err := tmpFile.Write(b); err != nil {
 		_ = tmpFile.Close()
 		_ = os.Remove(tmpPath)

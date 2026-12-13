@@ -363,7 +363,7 @@ func EnsureNodeID(configuredID, dataDir string) (string, error) {
 		return strings.TrimSpace(configuredID), nil
 	}
 	dataDir = ResolveDataDir(dataDir)
-	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return "", err
 	}
 	idPath := filepath.Join(dataDir, "node_id")

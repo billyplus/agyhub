@@ -74,7 +74,7 @@ func LoadOrCreateConfig(baseDir string) (Config, string, error) {
 			baseDir = filepath.Join(cfgDir, "agyhub")
 		}
 	}
-	if err := os.MkdirAll(baseDir, 0o755); err != nil {
+	if err := os.MkdirAll(baseDir, 0o700); err != nil {
 		return Config{}, "", err
 	}
 	cfgPath := filepath.Join(baseDir, "desktop.json")
@@ -106,7 +106,7 @@ func LoadOrCreateConfig(baseDir string) (Config, string, error) {
 // SaveConfig atomically persists Desktop configuration to disk.
 func SaveConfig(cfgPath string, cfg Config) error {
 	dir := filepath.Dir(cfgPath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	b, err := json.MarshalIndent(cfg, "", "  ")
@@ -118,6 +118,11 @@ func SaveConfig(cfgPath string, cfg Config) error {
 		return err
 	}
 	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
 	if _, err := tmp.Write(b); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)

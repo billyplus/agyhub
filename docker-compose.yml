@@ -7,9 +7,11 @@ services:
     container_name: agyhub
     restart: unless-stopped
     ports:
-      - "18300:18300"
+      # Bound to loopback (127.0.0.1) by default so Docker never bypasses host firewalls on public VPS hosts.
+      # Place behind Nginx / Caddy / Tailscale Serve for HTTPS, or set AGYHUB_BIND_IP to a Tailscale/LAN IP.
+      - "${AGYHUB_BIND_IP:-127.0.0.1}:18300:18300"
       # Per-node reverse tunnel gateway ports (keep range compact for Docker port mapping).
-      - "19001-19020:19001-19020"
+      - "${AGYHUB_BIND_IP:-127.0.0.1}:19001-19020:19001-19020"
     environment:
       AGYHUB_SERVER_LISTEN: ":18300"
       AGYHUB_DATA_DIR: "/data"

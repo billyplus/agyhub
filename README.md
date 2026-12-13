@@ -114,13 +114,15 @@ git clone https://github.com/billyplus/agyhub.git
 cd agyhub
 
 # Recommended: set strong credentials before starting
-export AGYHUB_AGENT_TOKEN="$(openssl rand -hex 16)"
+export AGYHUB_AGENT_TOKEN="$(openssl rand -hex 24)"
 export AGYHUB_SERVER_PASSWORD="your-strong-ui-password"
+# Ports bind to 127.0.0.1 on the host by default; set AGYHUB_BIND_IP to a Tailscale/LAN IP if needed:
+# export AGYHUB_BIND_IP="100.x.y.z"
 
 docker compose up -d
 ```
 
-Open `http://<server-ip>:18300` (or place Nginx / Caddy / Tailscale Serve in front for HTTPS).
+Open `http://127.0.0.1:18300` locally (or place Nginx / Caddy / Tailscale Serve in front for remote HTTPS access).
 If `AGYHUB_AGENT_TOKEN` or `AGYHUB_SERVER_PASSWORD` is left empty, check `docker compose logs agyhub` for the auto-generated credentials.
 
 ### Option 4: Build from Source

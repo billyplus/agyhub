@@ -31,7 +31,7 @@ func NewSQLiteStore(dataDir string) (*SQLiteStore, error) {
 	if dataDir == "" {
 		dataDir = "data"
 	}
-	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, err
 	}
 	dbPath := filepath.Join(dataDir, "agyhub.db")
@@ -50,6 +50,7 @@ func NewSQLiteStore(dataDir string) (*SQLiteStore, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	_ = os.Chmod(dbPath, 0o600)
 	if err := store.migrateFromJSON(filepath.Join(dataDir, "nodes.json")); err != nil {
 		log.Printf("[server] warning: migrate nodes.json failed: %v", err)
 	}

@@ -114,13 +114,15 @@ git clone https://github.com/billyplus/agyhub.git
 cd agyhub
 
 # 建议先设置持久化强密钥
-export AGYHUB_AGENT_TOKEN="$(openssl rand -hex 16)"
+export AGYHUB_AGENT_TOKEN="$(openssl rand -hex 24)"
 export AGYHUB_SERVER_PASSWORD="your-strong-ui-password"
+# 默认仅绑定宿主机 127.0.0.1（防 Docker 绕过防火墙暴露明文端口）；可信内网/Tailscale 可按需指定网卡 IP：
+# export AGYHUB_BIND_IP="100.x.y.z"
 
 docker compose up -d
 ```
 
-启动后访问 `http://<server-ip>:18300`（公网环境请前置 Nginx / Caddy / Tailscale Serve 终止 HTTPS）。
+启动后在本机访问 `http://127.0.0.1:18300`（公网环境请前置 Nginx / Caddy / Tailscale Serve 终止 HTTPS）。
 如果未设置 `AGYHUB_AGENT_TOKEN` 或 `AGYHUB_SERVER_PASSWORD`，可通过 `docker compose logs agyhub` 查看启动时自动生成的随机密钥。
 
 ### 方式四：从源码构建
