@@ -77,8 +77,37 @@ func TestDesktopManagerLocalAndRemoteModeSwitch(t *testing.T) {
 
 	// Clear LocalPassword for the remaining local/remote switch test.
 	cfg.LocalPassword = ""
-	if _, err := mgr.ApplyConfig(cfg); err != nil {
+	state, err = mgr.ApplyConfig(cfg)
+	if err != nil {
 		t.Fatalf("clear LocalPassword failed: %v", err)
+	}
+
+	// Verify that when LocalPassword is empty, the external LocalListen port blocks /api/info and /api/nodes
+	// while still serving /api/health (and /ws/agent), whereas the Desktop BridgeURL continues working seamlessly.
+	extBase := "http://127.0.0.1:" + state.LocalActualPort
+	extInfoResp, err := http.Get(extBase + "/api/info")
+	if err != nil {
+		t.Fatalf("external /api/info request failed: %v", err)
+	}
+	_ = extInfoResp.Body.Close()
+	if extInfoResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on external LocalListen /api/info when LocalPassword is empty, got %d", extInfoResp.StatusCode)
+	}
+	extHealthResp, err := http.Get(extBase + "/api/health")
+	if err != nil {
+		t.Fatalf("external /api/health request failed: %v", err)
+	}
+	_ = extHealthResp.Body.Close()
+	if extHealthResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on external LocalListen /api/health, got %d", extHealthResp.StatusCode)
+	}
+	bridgeInfoResp, err := http.Get(mgr.BridgeURL() + "/api/info")
+	if err != nil {
+		t.Fatalf("bridge /api/info request failed: %v", err)
+	}
+	_ = bridgeInfoResp.Body.Close()
+	if bridgeInfoResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on Desktop BridgeURL /api/info, got %d", bridgeInfoResp.StatusCode)
 	}
 
 	// Verify /_desktop/state and /api/health work through bridge.

@@ -257,7 +257,7 @@ func (m *Manager) ResolveOpenURL(nodeID string) (string, error) {
 	}
 	endpoint := strings.TrimRight(remoteTarget.String(), "/") + "/api/nodes/" + url.PathEscape(nodeID) + "/open-url"
 	client := &http.Client{Jar: jar, Timeout: 5 * time.Second}
-	resp, err := client.Get(endpoint)
+	resp, err := client.Post(endpoint, "application/json", nil)
 	if err != nil {
 		return "", err
 	}
@@ -470,8 +470,12 @@ func (m *Manager) startLocalLocked(ctx context.Context) {
 	lanIP := proxy.DetectLocalIP()
 	agentWSURL := fmt.Sprintf("ws://%s:%s/ws/agent", lanIP, actualPort)
 
+	externalHandler := handler
+	if strings.TrimSpace(m.cfg.LocalPassword) == "" {
+		externalHandler = agentOnlyServerGuard(handler)
+	}
 	httpSrv := &http.Server{
-		Handler:           handler,
+		Handler:           externalHandler,
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 
@@ -1043,6 +1047,20 @@ func writeDesktopJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+func agentOnlyServerGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ws/agent", "/ws/tunnel", "/api/health":
+			next.ServeHTTP(w, r)
+			return
+		default:
+			writeDesktopJSON(w, http.StatusUnauthorized, map[string]any{
+				"error": "external Web UI/API access is disabled until a Web login password is set in AgyHub Desktop settings",
+			})
+		}
+	})
+}
+
 func localhostBridgeGuard(bridgeHost string, next http.Handler) http.Handler {
 	_, bridgePort, _ := net.SplitHostPort(bridgeHost)
 	localhostHost := net.JoinHostPort("localhost", bridgePort)
@@ -1054,6 +1072,10 @@ func localhostBridgeGuard(bridgeHost string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !isAllowedHost(r.Host) {
 			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+		if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+			http.Error(w, "forbidden cross-site request", http.StatusForbidden)
 			return
 		}
 		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
