@@ -34,8 +34,9 @@ const (
 	// ProxyExtPrefix is the authenticated virtual namespace for AgyHub page extensions.
 	ProxyExtPrefix = "/_agyhub/ext/"
 
-	proxySessionCookieName = "agyhub_proxy_session"
-	proxyTicketTTL         = 60 * time.Second
+	proxySessionCookieName   = "agyhub_proxy_session"
+	controlSessionCookieName = "agyhub_session"
+	proxyTicketTTL           = 60 * time.Second
 	proxySessionTTL        = 4 * time.Hour
 	maxPendingProxyTickets = 256
 	maxInjectHTMLBytes     = 2 << 20 // 2 MiB safety cap for HTML injection
@@ -239,7 +240,7 @@ func (p *LANProxy) handler() http.Handler {
 			p.handleExtensionAsset(w, r)
 			return
 		}
-		stripProxySessionCookie(r)
+		stripInternalCookies(r)
 		rp.ServeHTTP(w, r)
 	})
 }
@@ -459,6 +460,34 @@ func (p *LANProxy) consumeTicket(ticket string) bool {
 	return ok && !now.After(exp)
 }
 
+func (p *LANProxy) sessionCookieName() string {
+	p.extMu.RLock()
+	nodeID := strings.TrimSpace(p.nodeMeta.ID)
+	p.extMu.RUnlock()
+	if nodeID == "" {
+		return proxySessionCookieName
+	}
+	if isSafeCookieSuffix(nodeID) {
+		return proxySessionCookieName + "_" + nodeID
+	}
+	sum := sha256.Sum256([]byte(nodeID))
+	return proxySessionCookieName + "_" + hex.EncodeToString(sum[:8])
+}
+
+func isSafeCookieSuffix(s string) bool {
+	if len(s) == 0 || len(s) > 32 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '-' && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
 func (p *LANProxy) issueSessionCookie(w http.ResponseWriter, r *http.Request) {
 	exp := time.Now().Add(proxySessionTTL).Unix()
 	nonceBytes := make([]byte, 8)
@@ -468,7 +497,7 @@ func (p *LANProxy) issueSessionCookie(w http.ResponseWriter, r *http.Request) {
 	val := base64.RawURLEncoding.EncodeToString([]byte(payload + "." + sig))
 
 	http.SetCookie(w, &http.Cookie{
-		Name:     proxySessionCookieName,
+		Name:     p.sessionCookieName(),
 		Value:    val,
 		Path:     "/",
 		HttpOnly: true,
@@ -479,7 +508,7 @@ func (p *LANProxy) issueSessionCookie(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *LANProxy) isAuthenticated(r *http.Request) bool {
-	cookie, err := r.Cookie(proxySessionCookieName)
+	cookie, err := r.Cookie(p.sessionCookieName())
 	if err != nil || cookie.Value == "" {
 		return false
 	}
@@ -506,7 +535,7 @@ func (p *LANProxy) sign(payload string) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-func stripProxySessionCookie(r *http.Request) {
+func stripInternalCookies(r *http.Request) {
 	cookies := r.Cookies()
 	if len(cookies) == 0 {
 		return
@@ -514,7 +543,9 @@ func stripProxySessionCookie(r *http.Request) {
 	kept := make([]string, 0, len(cookies))
 	removed := false
 	for _, c := range cookies {
-		if c.Name == proxySessionCookieName {
+		if c.Name == controlSessionCookieName ||
+			c.Name == proxySessionCookieName ||
+			strings.HasPrefix(c.Name, proxySessionCookieName+"_") {
 			removed = true
 			continue
 		}

@@ -382,3 +382,95 @@ func TestLANProxyExtensionInjectionAndAssets(t *testing.T) {
 		t.Fatalf("expected untouched HTML when extensions disabled, got: %s", string(offBody))
 	}
 }
+
+func TestMultiNodeSameHostCookieIsolationAndStripping(t *testing.T) {
+	var lastUpstreamCookie string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastUpstreamCookie = r.Header.Get("Cookie")
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer upstream.Close()
+
+	u, _ := url.Parse(upstream.URL)
+	_, portStr, _ := net.SplitHostPort(u.Host)
+	hubPort, _ := strconv.Atoi(portStr)
+
+	pA := New("127.0.0.1", 0, hubPort)
+	pA.SetNodeMeta(extensions.NodeMeta{ID: "node-alpha", Name: "Alpha"})
+	if err := pA.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = pA.Stop(ctx)
+	}()
+
+	pB := New("127.0.0.1", 0, hubPort)
+	pB.SetNodeMeta(extensions.NodeMeta{ID: "node-beta", Name: "Beta"})
+	if err := pB.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = pB.Stop(ctx)
+	}()
+
+	baseA := fmt.Sprintf("http://127.0.0.1:%d", pA.ListenPort())
+	baseB := fmt.Sprintf("http://127.0.0.1:%d", pB.ListenPort())
+
+	// Single shared CookieJar across both ports on 127.0.0.1 (RFC 6265 shares cookies across ports).
+	jar, _ := cookiejar.New(nil)
+	hostURL, _ := url.Parse("http://127.0.0.1/")
+	jar.SetCookies(hostURL, []*http.Cookie{
+		{Name: "agyhub_session", Value: "master-control-secret-session", Path: "/"},
+		{Name: "upstream_pref", Value: "keep-me", Path: "/"},
+	})
+	client := &http.Client{Jar: jar}
+
+	// 1. Authenticate on Node Alpha.
+	ticketA, err := pA.IssueTicket()
+	if err != nil {
+		t.Fatal(err)
+	}
+	respA, err := client.Get(baseA + ProxyAuthPath + "?ticket=" + url.QueryEscape(ticketA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respA.Body.Close()
+	if respA.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on node A after ticket exchange, got %d", respA.StatusCode)
+	}
+
+	// 2. Authenticate on Node Beta on the same host 127.0.0.1.
+	ticketB, err := pB.IssueTicket()
+	if err != nil {
+		t.Fatal(err)
+	}
+	respB, err := client.Get(baseB + ProxyAuthPath + "?ticket=" + url.QueryEscape(ticketB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respB.Body.Close()
+	if respB.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on node B after ticket exchange, got %d", respB.StatusCode)
+	}
+
+	// 3. Node Alpha must STILL be authenticated (no cross-port cookie overwrite),
+	// and upstream must NOT receive agyhub_session or any agyhub_proxy_session_* cookies.
+	recheckA, err := client.Get(baseA + "/check")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = recheckA.Body.Close()
+	if recheckA.StatusCode != http.StatusOK {
+		t.Fatalf("expected node A session to remain valid after opening node B, got %d", recheckA.StatusCode)
+	}
+	if strings.Contains(lastUpstreamCookie, "agyhub_session") || strings.Contains(lastUpstreamCookie, "agyhub_proxy_session") {
+		t.Fatalf("expected AgyHub control & proxy cookies stripped before upstream, got %q", lastUpstreamCookie)
+	}
+	if lastUpstreamCookie != "upstream_pref=keep-me" {
+		t.Fatalf("expected unrelated upstream cookie preserved, got %q", lastUpstreamCookie)
+	}
+}
