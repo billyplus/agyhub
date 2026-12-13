@@ -166,7 +166,7 @@ func (a *AuthManager) IssueSessionCookie(w http.ResponseWriter, r *http.Request)
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
+		Secure:   isHTTPSRequest(r),
 		MaxAge:   int(sessionTTL.Seconds()),
 	})
 }

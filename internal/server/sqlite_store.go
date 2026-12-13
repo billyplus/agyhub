@@ -134,6 +134,9 @@ CREATE TABLE IF NOT EXISTS meta (
 func (s *SQLiteStore) migrateFromJSON(jsonPath string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil
+	}
 
 	var migrated string
 	err := s.db.QueryRow(`SELECT value FROM meta WHERE key = 'migrated_nodes_json'`).Scan(&migrated)
@@ -178,6 +181,9 @@ func (s *SQLiteStore) migrateFromJSON(jsonPath string) error {
 func (s *SQLiteStore) LoadAll() ([]protocol.NodeInfo, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil, nil
+	}
 
 	rows, err := s.db.Query(`
 SELECT
@@ -248,6 +254,9 @@ func (s *SQLiteStore) SaveAll(nodes []protocol.NodeInfo) error {
 }
 
 func (s *SQLiteStore) saveAllLocked(nodes []protocol.NodeInfo) error {
+	if s.db == nil {
+		return nil
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err

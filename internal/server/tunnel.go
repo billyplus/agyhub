@@ -186,7 +186,7 @@ func (m *TunnelManager) EnsureNodePort(nodeID string, preferredPort int) (int, e
 
 // ServeAgentTunnel upgrades an Agent WebSocket connection on /ws/tunnel and binds it
 // as the active yamux reverse tunnel session for nodeID.
-func (m *TunnelManager) ServeAgentTunnel(w http.ResponseWriter, r *http.Request, upgrader websocket.Upgrader, nodeID string) {
+func (m *TunnelManager) ServeAgentTunnel(w http.ResponseWriter, r *http.Request, upgrader websocket.Upgrader, nodeID string, preferredPort ...int) {
 	if !m.Enabled() {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "tunnel gateway disabled"})
 		return
@@ -207,7 +207,11 @@ func (m *TunnelManager) ServeAgentTunnel(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	port, err := m.EnsureNodePort(nodeID, 0)
+	pref := 0
+	if len(preferredPort) > 0 {
+		pref = preferredPort[0]
+	}
+	port, err := m.EnsureNodePort(nodeID, pref)
 	if err != nil {
 		_ = sess.Close()
 		log.Printf("[tunnel] port alloc failed for %s: %v", nodeID, err)

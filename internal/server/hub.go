@@ -25,6 +25,17 @@ var (
 	ErrNodeNotFound = errors.New("node not found")
 	ErrNodeOffline  = errors.New("node is offline")
 	ErrNoHubToken   = errors.New("node hub is not running or has no token yet")
+
+	agentWSReadTimeout  = 35 * time.Second
+	agentWSPingInterval = 15 * time.Second
+	uiWSReadTimeout     = 60 * time.Second
+	uiWSPingInterval    = 25 * time.Second
+	tunnelRegisterWait  = 1500 * time.Millisecond
+)
+
+const (
+	maxAgentWSMessageBytes = 2 << 20  // 2 MiB
+	maxUIWSMessageBytes    = 64 << 10 // 64 KiB
 )
 
 type nodeEntry struct {
@@ -47,6 +58,12 @@ func (ac *agentConn) send(msg protocol.Message) error {
 	return ac.conn.WriteJSON(msg)
 }
 
+func (ac *agentConn) ping() error {
+	ac.writeMu.Lock()
+	defer ac.writeMu.Unlock()
+	return ac.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second))
+}
+
 type uiClient struct {
 	conn    *websocket.Conn
 	writeMu sync.Mutex
@@ -59,10 +76,19 @@ func (uc *uiClient) send(ev protocol.UIEvent) error {
 	return uc.conn.WriteJSON(ev)
 }
 
+func (uc *uiClient) ping() error {
+	uc.writeMu.Lock()
+	defer uc.writeMu.Unlock()
+	return uc.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second))
+}
+
 // Hub tracks all registered Agent nodes, dispatches RPC commands, manages
 // reverse tunnels, and broadcasts live state/log events to connected Web UI clients.
 type Hub struct {
 	mu        sync.RWMutex
+	wsClosed  bool
+	activeWS  map[*websocket.Conn]struct{}
+	wsWG      sync.WaitGroup
 	nodes     map[string]*nodeEntry
 	pending   map[string]chan protocol.CommandResultPayload
 	uiSubs    map[*uiClient]struct{}
@@ -72,18 +98,23 @@ type Hub struct {
 	extCfg    protocol.ExtensionsConfig
 	tunnels   *TunnelManager
 	persistMu sync.Mutex
-	persistWG sync.WaitGroup
+
+	persistSchedMu  sync.Mutex
+	persistCond     *sync.Cond
+	persistInFlight int
 }
 
 // NewHub initializes a Hub backed by an optional NodeStore and optional TunnelConfig.
 func NewHub(store NodeStore, tunnelCfg ...TunnelConfig) (*Hub, error) {
 	h := &Hub{
-		nodes:   make(map[string]*nodeEntry),
-		pending: make(map[string]chan protocol.CommandResultPayload),
-		uiSubs:  make(map[*uiClient]struct{}),
-		store:   store,
-		extCfg:  protocol.DefaultExtensionsConfig(),
+		activeWS: make(map[*websocket.Conn]struct{}),
+		nodes:    make(map[string]*nodeEntry),
+		pending:  make(map[string]chan protocol.CommandResultPayload),
+		uiSubs:   make(map[*uiClient]struct{}),
+		store:    store,
+		extCfg:   protocol.DefaultExtensionsConfig(),
 	}
+	h.persistCond = sync.NewCond(&h.persistSchedMu)
 	if as, ok := store.(AuditStore); ok {
 		h.audit = as
 	}
@@ -122,12 +153,43 @@ func NewHub(store NodeStore, tunnelCfg ...TunnelConfig) (*Hub, error) {
 	return h, nil
 }
 
-// Close shuts down active reverse tunnel listeners/sessions and waits for pending persistence.
+// Close shuts down active WebSocket sessions, reverse tunnel listeners/sessions,
+// and waits for all handler goroutines and pending persistence writes to complete.
 func (h *Hub) Close() {
+	h.mu.Lock()
+	h.wsClosed = true
+	conns := make([]*websocket.Conn, 0, len(h.activeWS))
+	for c := range h.activeWS {
+		conns = append(conns, c)
+	}
+	h.mu.Unlock()
+
+	for _, c := range conns {
+		_ = c.Close()
+	}
 	if h.tunnels != nil {
 		h.tunnels.Close()
 	}
+	h.wsWG.Wait()
 	h.WaitPersisted()
+}
+
+func (h *Hub) trackWS(conn *websocket.Conn) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.wsClosed {
+		return false
+	}
+	h.activeWS[conn] = struct{}{}
+	h.wsWG.Add(1)
+	return true
+}
+
+func (h *Hub) untrackWS(conn *websocket.Conn) {
+	h.mu.Lock()
+	delete(h.activeWS, conn)
+	h.mu.Unlock()
+	h.wsWG.Done()
 }
 
 // ListNodes returns a deterministic sorted snapshot of all known nodes (without raw hub tokens).
@@ -331,12 +393,55 @@ func (h *Hub) RemoveOfflineNode(id string) error {
 }
 
 // ServeAgentTunnel handles an incoming yamux reverse tunnel WebSocket from an Agent.
+// Only registered online nodes are permitted to bind a reverse tunnel port, preventing
+// arbitrary nodeId port-range exhaustion.
 func (h *Hub) ServeAgentTunnel(w http.ResponseWriter, r *http.Request, upgrader websocket.Upgrader, nodeID string) {
-	if h.tunnels == nil {
+	if h.tunnels == nil || !h.tunnels.Enabled() {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "reverse tunnel disabled"})
 		return
 	}
-	h.tunnels.ServeAgentTunnel(w, r, upgrader, nodeID)
+	if nodeID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing nodeId"})
+		return
+	}
+	preferredPort, ok := h.waitOnlineNodePort(r.Context(), nodeID, tunnelRegisterWait)
+	if !ok {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "node is not registered or online"})
+		return
+	}
+	h.tunnels.ServeAgentTunnel(w, r, upgrader, nodeID, preferredPort)
+}
+
+func (h *Hub) waitOnlineNodePort(ctx context.Context, nodeID string, maxWait time.Duration) (int, bool) {
+	check := func() (int, bool) {
+		h.mu.RLock()
+		defer h.mu.RUnlock()
+		entry, ok := h.nodes[nodeID]
+		if !ok || !entry.info.Online || entry.conn == nil {
+			return 0, false
+		}
+		return entry.info.TunnelPort, true
+	}
+	if port, ok := check(); ok {
+		return port, true
+	}
+	if maxWait <= 0 {
+		return 0, false
+	}
+	deadline := time.Now().Add(maxWait)
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return 0, false
+		case <-ticker.C:
+			if port, ok := check(); ok {
+				return port, true
+			}
+		}
+	}
+	return check()
 }
 
 // RecordAudit writes an operational audit entry if an AuditStore is configured.
@@ -509,13 +614,42 @@ func (h *Hub) ServeAgentWS(w http.ResponseWriter, r *http.Request, upgrader webs
 	if err != nil {
 		return
 	}
+	if !h.trackWS(conn) {
+		_ = conn.Close()
+		return
+	}
+	defer h.untrackWS(conn)
 	defer conn.Close()
+
+	conn.SetReadLimit(maxAgentWSMessageBytes)
+	_ = conn.SetReadDeadline(time.Now().Add(agentWSReadTimeout))
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(agentWSReadTimeout))
+	})
 
 	// Determine remote peer IP in case agent advertised empty/loopback proxy host.
 	remoteIP, _, _ := net.SplitHostPort(r.RemoteAddr)
 
 	ac := &agentConn{conn: conn}
 	var registeredID string
+
+	pingDone := make(chan struct{})
+	defer close(pingDone)
+	go func() {
+		ticker := time.NewTicker(agentWSPingInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-pingDone:
+				return
+			case <-ticker.C:
+				if err := ac.ping(); err != nil {
+					_ = conn.Close()
+					return
+				}
+			}
+		}
+	}()
 
 	defer func() {
 		if registeredID != "" {
@@ -528,6 +662,7 @@ func (h *Hub) ServeAgentWS(w http.ResponseWriter, r *http.Request, upgrader webs
 		if err != nil {
 			return
 		}
+		_ = conn.SetReadDeadline(time.Now().Add(agentWSReadTimeout))
 		var msg protocol.Message
 		if err := json.Unmarshal(data, &msg); err != nil {
 			continue
@@ -603,12 +738,26 @@ func (h *Hub) ServeUIWS(w http.ResponseWriter, r *http.Request, upgrader websock
 	if err != nil {
 		return
 	}
+	if !h.trackWS(conn) {
+		_ = conn.Close()
+		return
+	}
+	defer h.untrackWS(conn)
+
+	conn.SetReadLimit(maxUIWSMessageBytes)
+	_ = conn.SetReadDeadline(time.Now().Add(uiWSReadTimeout))
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(uiWSReadTimeout))
+	})
 	client := &uiClient{conn: conn}
 
 	h.mu.Lock()
 	h.uiSubs[client] = struct{}{}
 	snapshot := h.listNodesLocked()
 	h.mu.Unlock()
+
+	pingDone := make(chan struct{})
+	defer close(pingDone)
 
 	defer func() {
 		h.mu.Lock()
@@ -624,11 +773,28 @@ func (h *Hub) ServeUIWS(w http.ResponseWriter, r *http.Request, upgrader websock
 		return
 	}
 
+	go func() {
+		ticker := time.NewTicker(uiWSPingInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-pingDone:
+				return
+			case <-ticker.C:
+				if err := client.ping(); err != nil {
+					_ = conn.Close()
+					return
+				}
+			}
+		}
+	}()
+
 	// Drain client frames (pings/keepalives) until disconnect.
 	for {
 		if _, _, err := conn.ReadMessage(); err != nil {
 			return
 		}
+		_ = conn.SetReadDeadline(time.Now().Add(uiWSReadTimeout))
 	}
 }
 
@@ -894,9 +1060,19 @@ func (h *Hub) persistAsync(snapshot []protocol.NodeInfo) {
 	if h.store == nil {
 		return
 	}
-	h.persistWG.Add(1)
+	h.persistSchedMu.Lock()
+	h.persistInFlight++
+	h.persistSchedMu.Unlock()
+
 	go func() {
-		defer h.persistWG.Done()
+		defer func() {
+			h.persistSchedMu.Lock()
+			h.persistInFlight--
+			if h.persistInFlight == 0 && h.persistCond != nil {
+				h.persistCond.Broadcast()
+			}
+			h.persistSchedMu.Unlock()
+		}()
 		h.persistMu.Lock()
 		defer h.persistMu.Unlock()
 		if err := h.store.SaveAll(snapshot); err != nil {
@@ -907,7 +1083,11 @@ func (h *Hub) persistAsync(snapshot []protocol.NodeInfo) {
 
 // WaitPersisted blocks until all in-flight asynchronous node store writes finish.
 func (h *Hub) WaitPersisted() {
-	h.persistWG.Wait()
+	h.persistSchedMu.Lock()
+	for h.persistInFlight > 0 {
+		h.persistCond.Wait()
+	}
+	h.persistSchedMu.Unlock()
 }
 
 func newRequestID() string {

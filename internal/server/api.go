@@ -21,6 +21,11 @@ import (
 	"agyhub/internal/protocol"
 )
 
+const (
+	maxLoginBodyBytes = 4 << 10 // 4 KiB
+	maxAPIBodyBytes   = 1 << 20 // 1 MiB
+)
+
 // ServerInfo exposes runtime metadata to the Web UI (e.g. for building Add Node commands).
 type ServerInfo struct {
 	Version       string `json:"version"`
@@ -74,6 +79,7 @@ func NewHandler(hub *Hub, auth *AuthManager, info ServerInfo, uiFS fs.FS) http.H
 		var body struct {
 			Password string `json:"password"`
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxLoginBodyBytes)
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
 			return
@@ -163,7 +169,7 @@ func NewHandler(hub *Hub, auth *AuthManager, info ServerInfo, uiFS fs.FS) http.H
 		w.Header().Set("Expires", "0")
 
 		reqScheme := "http"
-		if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+		if isHTTPSRequest(r) {
 			reqScheme = "https"
 		}
 		openURL, err := hub.GetOpenURL(r.Context(), id, r.Host, reqScheme, r.URL.Query().Get("mode"))
@@ -362,7 +368,7 @@ func NewHandler(hub *Hub, auth *AuthManager, info ServerInfo, uiFS fs.FS) http.H
 		mux.Handle("/", spaHandler(uiFS))
 	}
 
-	return securityHeadersMiddleware(mux)
+	return securityHeadersMiddleware(apiGuardMiddleware(auth, mux))
 }
 
 func handleNodeAction(hub *Hub, action string, timeout time.Duration) http.HandlerFunc {
@@ -404,16 +410,37 @@ func handleNodeAction(hub *Hub, action string, timeout time.Duration) http.Handl
 }
 
 func clientIP(r *http.Request) string {
-	if fwd := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); fwd != "" {
-		if first, _, ok := strings.Cut(fwd, ","); ok {
-			return strings.TrimSpace(first)
+	// Only trust forwarded IP headers from a local loopback reverse proxy,
+	// and take the rightmost X-Forwarded-For entry appended by that local proxy
+	// so client-supplied X-Forwarded-For headers cannot bypass login rate limits.
+	if isLoopbackRemoteAddr(r.RemoteAddr) {
+		if fwd := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); fwd != "" {
+			parts := strings.Split(fwd, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				if candidate := strings.TrimSpace(parts[i]); candidate != "" {
+					return candidate
+				}
+			}
 		}
-		return fwd
+		if realIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); realIP != "" {
+			return realIP
+		}
 	}
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && host != "" {
 		return host
 	}
 	return r.RemoteAddr
+}
+
+func isHTTPSRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	return isLoopbackRemoteAddr(r.RemoteAddr) &&
+		strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
 }
 
 func writeCommandError(w http.ResponseWriter, err error) {
@@ -460,6 +487,52 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func apiGuardMiddleware(auth *AuthManager, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/health" {
+			// When UI password authentication is disabled (loopback no-auth mode),
+			// strictly enforce a loopback Host header to block DNS rebinding attacks.
+			if auth != nil && !auth.UIAuthRequired() && !isLoopbackHostHeader(r.Host) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden host"})
+				return
+			}
+			if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "cross-site request blocked"})
+				return
+			}
+			if !isAllowedUIWSOrigin(r) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "cross-origin request blocked"})
+				return
+			}
+			if r.Body != nil && r.URL.Path != "/api/auth/login" {
+				switch r.Method {
+				case http.MethodPost, http.MethodPut, http.MethodPatch:
+					r.Body = http.MaxBytesReader(w, r.Body, maxAPIBodyBytes)
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isLoopbackHostHeader(hostport string) bool {
+	trimmed := strings.TrimSpace(hostport)
+	if trimmed == "" {
+		return false
+	}
+	host := trimmed
+	if h, _, err := net.SplitHostPort(trimmed); err == nil {
+		host = h
+	} else {
+		host = strings.Trim(trimmed, "[]")
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func securityHeadersMiddleware(next http.Handler) http.Handler {

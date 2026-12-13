@@ -36,7 +36,7 @@ func TestServerAgentRPCAuthAndTokenIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { hub.WaitPersisted() })
+	t.Cleanup(func() { hub.Close() })
 	auth := NewAuthManager("agent-secret", "ui-pass")
 	uiFS := fstest.MapFS{
 		"index.html": {Data: []byte("<!doctype html><title>AgyHub</title>")},
@@ -601,7 +601,7 @@ func TestExtensionsConfigPersistenceAndSync(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer store.Close()
+	t.Cleanup(func() { _ = store.Close() })
 
 	hub, err := NewHub(store)
 	if err != nil {
@@ -611,7 +611,7 @@ func TestExtensionsConfigPersistenceAndSync(t *testing.T) {
 
 	auth := NewAuthManager("agent-secret", "")
 	srv := httptest.NewServer(NewHandler(hub, auth, ServerInfo{Version: "test", Mode: "server"}, nil))
-	defer srv.Close()
+	t.Cleanup(func() { srv.Close() })
 
 	// Connect an agent and verify it receives initial sync_extensions upon register.
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/agent"
@@ -728,4 +728,224 @@ func TestExtensionsConfigPersistenceAndSync(t *testing.T) {
 	if reloaded.Version != putBody.Config.Version || reloaded.Plugins[protocol.PluginNodeBadge].Enabled {
 		t.Fatalf("expected reloaded extensions config from SQLite to match saved state, got %+v", reloaded)
 	}
+}
+
+func TestServerSecurityHardeningCSRFRebindingRateLimitAndTunnelAuth(t *testing.T) {
+	// 1. Test clientIP & isHTTPSRequest against X-Forwarded-* spoofing.
+	directReq := httptest.NewRequest(http.MethodPost, "http://192.168.1.10:18300/api/auth/login", nil)
+	directReq.RemoteAddr = "198.51.100.77:54321"
+	directReq.Header.Set("X-Forwarded-For", "1.2.3.4")
+	directReq.Header.Set("X-Forwarded-Proto", "https")
+	if got := clientIP(directReq); got != "198.51.100.77" {
+		t.Fatalf("expected direct non-loopback clientIP to ignore X-Forwarded-For, got %q", got)
+	}
+	if isHTTPSRequest(directReq) {
+		t.Fatal("expected non-loopback request to ignore spoofed X-Forwarded-Proto")
+	}
+
+	proxiedReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18300/api/auth/login", nil)
+	proxiedReq.RemoteAddr = "127.0.0.1:41234"
+	proxiedReq.Header.Set("X-Forwarded-For", "10.0.0.1, 10.0.0.2, 203.0.113.88")
+	if got := clientIP(proxiedReq); got != "203.0.113.88" {
+		t.Fatalf("expected rightmost X-Forwarded-For IP from local proxy, got %q", got)
+	}
+
+	// 2. Verify rotating spoofed leftmost X-Forwarded-For behind a local reverse proxy STILL triggers 429 rate limit.
+	store, err := NewSQLiteStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	origRegWait := tunnelRegisterWait
+	tunnelRegisterWait = 60 * time.Millisecond
+	t.Cleanup(func() { tunnelRegisterWait = origRegWait })
+
+	hub, err := NewHub(store, TunnelConfig{
+		Enabled:   true,
+		Bind:      "127.0.0.1",
+		PortStart: 19401,
+		PortEnd:   19405,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { hub.Close() })
+
+	auth := NewAuthManager("agent-secret", "strong-ui-pass")
+	srv := httptest.NewServer(NewHandler(hub, auth, ServerInfo{
+		Version:       "test",
+		AgentToken:    "agent-secret",
+		Mode:          "server",
+		TunnelEnabled: true,
+	}, nil))
+	t.Cleanup(func() { srv.Close() })
+
+	for i := 0; i < 5; i++ {
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/auth/login", bytes.NewBufferString(`{"password":"wrong"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Forwarded-For", fmt.Sprintf("10.99.0.%d, 203.0.113.99", i+1))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: expected 401, got %d", i+1, resp.StatusCode)
+		}
+	}
+	spoofedAttempt, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/auth/login", bytes.NewBufferString(`{"password":"strong-ui-pass"}`))
+	spoofedAttempt.Header.Set("Content-Type", "application/json")
+	spoofedAttempt.Header.Set("X-Forwarded-For", "10.99.99.99, 203.0.113.99")
+	spoofedResp, err := http.DefaultClient.Do(spoofedAttempt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = spoofedResp.Body.Close()
+	if spoofedResp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 despite spoofed leftmost X-Forwarded-For, got %d", spoofedResp.StatusCode)
+	}
+
+	// 3. Cross-origin and cross-port REST API requests must be blocked with 403 even with a valid session cookie.
+	jar, _ := cookiejar.New(nil)
+	authedClient := &http.Client{Jar: jar}
+	loginReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/auth/login", bytes.NewBufferString(`{"password":"strong-ui-pass"}`))
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginReq.Header.Set("X-Forwarded-For", "203.0.113.100")
+	loginResp, err := authedClient.Do(loginReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = loginResp.Body.Close()
+	if loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 login from fresh IP, got %d", loginResp.StatusCode)
+	}
+
+	for _, badHeaders := range []map[string]string{
+		{"Origin": "https://evil.example.com"},
+		{"Origin": "http://127.0.0.1:9999"},
+		{"Origin": "null"},
+		{"Sec-Fetch-Site": "cross-site"},
+	} {
+		csrfReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/nodes/batch", bytes.NewBufferString(`{"action":"stop"}`))
+		for k, v := range badHeaders {
+			csrfReq.Header.Set(k, v)
+		}
+		csrfResp, err := authedClient.Do(csrfReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = csrfResp.Body.Close()
+		if csrfResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for headers %v, got %d", badHeaders, csrfResp.StatusCode)
+		}
+	}
+
+	// 4. Unregistered nodeId on /ws/tunnel must be rejected without allocating a tunnel port.
+	tunnelWSURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/tunnel?nodeId=unregistered-ghost"
+	_, ghostResp, err := websocket.DefaultDialer.Dial(tunnelWSURL, http.Header{
+		"Authorization": {"Bearer agent-secret"},
+	})
+	if err == nil {
+		t.Fatal("expected /ws/tunnel for unregistered nodeId to fail")
+	}
+	if ghostResp == nil || ghostResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for unregistered tunnel nodeId, got %v", ghostResp)
+	}
+	if port, _ := hub.tunnels.GetNodeState("unregistered-ghost"); port != 0 {
+		t.Fatalf("expected 0 port allocated for unregistered nodeId, got %d", port)
+	}
+
+	// 5. Loopback no-auth server must block DNS rebinding Host headers while allowing localhost / 127.0.0.1.
+	noAuthSrv := httptest.NewServer(NewHandler(hub, NewAuthManager("agent-secret", ""), ServerInfo{Version: "test"}, nil))
+	t.Cleanup(func() { noAuthSrv.Close() })
+
+	rebindReq, _ := http.NewRequest(http.MethodGet, noAuthSrv.URL+"/api/info", nil)
+	rebindReq.Host = "rebind.attacker.example:18300"
+	rebindResp, err := http.DefaultClient.Do(rebindReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rebindResp.Body.Close()
+	if rebindResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for DNS rebinding Host header on no-auth server, got %d", rebindResp.StatusCode)
+	}
+
+	localReq, _ := http.NewRequest(http.MethodGet, noAuthSrv.URL+"/api/info", nil)
+	localReq.Host = "localhost:18300"
+	localResp, err := http.DefaultClient.Do(localReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = localResp.Body.Close()
+	if localResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for localhost Host header, got %d", localResp.StatusCode)
+	}
+}
+
+func TestAgentWSReadTimeoutMarksSilentZombieNodeOffline(t *testing.T) {
+	origReadTimeout := agentWSReadTimeout
+	origPingInterval := agentWSPingInterval
+	agentWSReadTimeout = 180 * time.Millisecond
+	agentWSPingInterval = 60 * time.Millisecond
+	t.Cleanup(func() {
+		agentWSReadTimeout = origReadTimeout
+		agentWSPingInterval = origPingInterval
+	})
+
+	hub, err := NewHub(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { hub.Close() })
+
+	srv := httptest.NewServer(NewHandler(hub, NewAuthManager("tok", ""), ServerInfo{Version: "test"}, nil))
+	t.Cleanup(func() { srv.Close() })
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/agent"
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{
+		"Authorization": {"Bearer tok"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// Disable automatic Pong replies and stop reading so this connection simulates a dead/frozen peer.
+	conn.SetPingHandler(func(string) error { return nil })
+
+	regMsg, _ := protocol.EncodeMessage(protocol.MsgRegister, "", protocol.RegisterPayload{
+		Node: protocol.NodeInfo{
+			ID:     "zombie-node",
+			Name:   "Frozen-Laptop",
+			OS:     "linux",
+			Arch:   "amd64",
+			Status: protocol.StatusRunning,
+		},
+	})
+	if err := conn.WriteJSON(regMsg); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		if n, ok := hub.GetNode("zombie-node"); ok && n.Online {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if n, ok := hub.GetNode("zombie-node"); !ok || !n.Online {
+		t.Fatalf("expected zombie-node initially online, got %+v", n)
+	}
+
+	// Do not read or send anything; server read deadline must expire and mark node offline.
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if n, ok := hub.GetNode("zombie-node"); ok && !n.Online {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	n, _ := hub.GetNode("zombie-node")
+	t.Fatalf("expected silent zombie node marked offline after read deadline, still got %+v", n)
 }
