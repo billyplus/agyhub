@@ -343,20 +343,26 @@ func parseBool(v string) bool {
 	}
 }
 
+// ResolveDataDir returns trimmed dataDir if non-empty, or the user's config dir
+// (<UserConfigDir>/agyhub), falling back to "data".
+func ResolveDataDir(dataDir string) string {
+	if trimmed := strings.TrimSpace(dataDir); trimmed != "" {
+		return trimmed
+	}
+	home, err := os.UserConfigDir()
+	if err != nil {
+		return "data"
+	}
+	return filepath.Join(home, "agyhub")
+}
+
 // EnsureNodeID returns cfg.NodeID if set, or loads/creates a persistent random ID
 // stored under dataDir/node_id so agent restarts retain the same node identity.
 func EnsureNodeID(configuredID, dataDir string) (string, error) {
 	if strings.TrimSpace(configuredID) != "" {
 		return strings.TrimSpace(configuredID), nil
 	}
-	if dataDir == "" {
-		home, err := os.UserConfigDir()
-		if err != nil {
-			dataDir = "data"
-		} else {
-			dataDir = filepath.Join(home, "agyhub")
-		}
-	}
+	dataDir = ResolveDataDir(dataDir)
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return "", err
 	}

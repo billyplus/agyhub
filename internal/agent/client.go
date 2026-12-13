@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -26,16 +27,18 @@ import (
 
 // Client connects a local Supervisor and LANProxy to a AgyHub Server over WebSocket.
 type Client struct {
-	cfg        config.AgentConfig
-	nodeID     string
-	hostname   string
-	supervisor *supervisor.Supervisor
-	proxy      *proxy.LANProxy
+	cfg           config.AgentConfig
+	overridesPath string
+	nodeID        string
+	hostname      string
+	supervisor    *supervisor.Supervisor
+	proxy         *proxy.LANProxy
 
 	mu           sync.RWMutex
 	name         string
 	proxyHost    string
 	accessMode   protocol.AccessMode
+	overrides    protocol.NodeConfigPatch
 	extCfg       protocol.ExtensionsConfig
 	onConnChange func(connected bool, err error)
 
@@ -45,6 +48,12 @@ type Client struct {
 
 // NewClient initializes a AgyHub Agent client for the given AgentConfig.
 func NewClient(cfg config.AgentConfig, buildCmd ...supervisor.CommandBuilder) (*Client, error) {
+	resolvedDataDir := config.ResolveDataDir(cfg.DataDir)
+	cfg.DataDir = resolvedDataDir
+	overridesPath := filepath.Join(resolvedDataDir, "agent_overrides.json")
+	overrides := loadAgentOverrides(overridesPath)
+	applyOverridesToAgentConfig(&cfg, overrides)
+
 	nodeID, err := config.EnsureNodeID(cfg.NodeID, cfg.DataDir)
 	if err != nil {
 		return nil, fmt.Errorf("ensure node id: %w", err)
@@ -82,14 +91,16 @@ func NewClient(cfg config.AgentConfig, buildCmd ...supervisor.CommandBuilder) (*
 	}
 
 	c := &Client{
-		cfg:        cfg,
-		nodeID:     nodeID,
-		hostname:   hostname,
-		name:       name,
-		proxyHost:  proxyHost,
-		accessMode: accessMode,
-		extCfg:     protocol.DefaultExtensionsConfig(),
-		proxy:      proxy.New(cfg.ProxyBind, cfg.ProxyPort, cfg.HubPort),
+		cfg:           cfg,
+		overridesPath: overridesPath,
+		nodeID:        nodeID,
+		hostname:      hostname,
+		name:          name,
+		proxyHost:     proxyHost,
+		accessMode:    accessMode,
+		overrides:     overrides,
+		extCfg:        protocol.DefaultExtensionsConfig(),
+		proxy:         proxy.New(cfg.ProxyBind, cfg.ProxyPort, cfg.HubPort),
 	}
 
 	c.supervisor = supervisor.New(supervisor.Options{
@@ -432,8 +443,141 @@ func (c *Client) applyConfigPatch(ctx context.Context, patch protocol.NodeConfig
 		return err
 	}
 
+	c.mu.Lock()
+	mergeConfigPatch(&c.overrides, patch)
+	toSave := cloneConfigPatch(c.overrides)
+	savePath := c.overridesPath
+	c.mu.Unlock()
+
+	if savePath != "" {
+		if err := saveAgentOverrides(savePath, toSave); err != nil {
+			log.Printf("[agent] warning: persist runtime config overrides failed: %v", err)
+		}
+	}
+
 	c.pushStatus(snap)
 	return nil
+}
+
+func loadAgentOverrides(path string) protocol.NodeConfigPatch {
+	if path == "" {
+		return protocol.NodeConfigPatch{}
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return protocol.NodeConfigPatch{}
+	}
+	var patch protocol.NodeConfigPatch
+	if err := json.Unmarshal(b, &patch); err != nil {
+		log.Printf("[agent] warning: parse %s failed: %v", path, err)
+		return protocol.NodeConfigPatch{}
+	}
+	return patch
+}
+
+func saveAgentOverrides(path string, patch protocol.NodeConfigPatch) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(patch, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "agent_overrides.json.*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if _, err := tmp.Write(append(b, '\n')); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return os.Rename(tmpPath, path)
+}
+
+func applyOverridesToAgentConfig(cfg *config.AgentConfig, ov protocol.NodeConfigPatch) {
+	if ov.Name != nil && strings.TrimSpace(*ov.Name) != "" {
+		cfg.Name = strings.TrimSpace(*ov.Name)
+	}
+	if ov.WorkDir != nil {
+		cfg.WorkDir = strings.TrimSpace(*ov.WorkDir)
+	}
+	if ov.HubPort != nil && *ov.HubPort > 0 {
+		cfg.HubPort = *ov.HubPort
+	}
+	if ov.ProxyPort != nil && *ov.ProxyPort > 0 {
+		cfg.ProxyPort = *ov.ProxyPort
+	}
+	if ov.ProxyHost != nil {
+		cfg.ProxyHost = strings.TrimSpace(*ov.ProxyHost)
+	}
+	if ov.AutoStart != nil {
+		cfg.AutoStart = *ov.AutoStart
+	}
+	if ov.AutoRestart != nil {
+		cfg.AutoRestart = *ov.AutoRestart
+	}
+	if ov.AccessMode != nil {
+		switch *ov.AccessMode {
+		case protocol.AccessTunnel, protocol.AccessDirectLAN:
+			cfg.AccessMode = string(*ov.AccessMode)
+		}
+	}
+}
+
+func mergeConfigPatch(dst *protocol.NodeConfigPatch, src protocol.NodeConfigPatch) {
+	if src.Name != nil && strings.TrimSpace(*src.Name) != "" {
+		v := strings.TrimSpace(*src.Name)
+		dst.Name = &v
+	}
+	if src.WorkDir != nil {
+		v := strings.TrimSpace(*src.WorkDir)
+		dst.WorkDir = &v
+	}
+	if src.HubPort != nil && *src.HubPort > 0 {
+		v := *src.HubPort
+		dst.HubPort = &v
+	}
+	if src.ProxyPort != nil && *src.ProxyPort > 0 {
+		v := *src.ProxyPort
+		dst.ProxyPort = &v
+	}
+	if src.ProxyHost != nil {
+		v := strings.TrimSpace(*src.ProxyHost)
+		dst.ProxyHost = &v
+	}
+	if src.AutoStart != nil {
+		v := *src.AutoStart
+		dst.AutoStart = &v
+	}
+	if src.AutoRestart != nil {
+		v := *src.AutoRestart
+		dst.AutoRestart = &v
+	}
+	if src.AccessMode != nil {
+		switch *src.AccessMode {
+		case protocol.AccessTunnel, protocol.AccessDirectLAN:
+			v := *src.AccessMode
+			dst.AccessMode = &v
+		}
+	}
+}
+
+func cloneConfigPatch(in protocol.NodeConfigPatch) protocol.NodeConfigPatch {
+	var out protocol.NodeConfigPatch
+	mergeConfigPatch(&out, in)
+	return out
 }
 
 func (c *Client) sendCommandResult(requestID string, res protocol.CommandResultPayload) {
