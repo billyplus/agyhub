@@ -1,1 +1,0 @@
-{"root":["./src/App.tsx","./src/api.ts","./src/main.tsx","./src/types.ts","./src/components/AddNodeModal.tsx","./src/components/AuditDrawer.tsx","./src/components/DesktopSettingsModal.tsx","./src/components/LoginScreen.tsx","./src/components/LogsDrawer.tsx","./src/components/NodeCard.tsx","./src/components/NodeSettingsModal.tsx","./src/hooks/useAgyHubWS.ts"],"version":"5.8.3"}
