@@ -91,6 +91,9 @@ curl -fsSL https://raw.githubusercontent.com/billyplus/agyhub/main/scripts/insta
 
 # 允许安装预发布版 / 强制重装
 curl -fsSL https://raw.githubusercontent.com/billyplus/agyhub/main/scripts/install.sh | sh -s -- --prerelease --force
+
+# 安装每日滚动测试版 (Nightly)
+curl -fsSL https://raw.githubusercontent.com/billyplus/agyhub/main/scripts/install.sh | sh -s -- --nightly --force
 ```
 
 > [!NOTE]
@@ -105,9 +108,21 @@ curl -fsSL https://raw.githubusercontent.com/billyplus/agyhub/main/scripts/insta
 | **CLI（`server` / `agent` / `all`）** | `agyhub-<ver>-windows-*.zip` | `agyhub-<ver>-darwin-*.tar.gz` | `agyhub-<ver>-linux-*.tar.gz` |
 | **桌面客户端（Wails v3）** | `AgyHub-desktop-<ver>-windows-*.zip` | `AgyHub-<ver>-darwin-*.dmg` | `AgyHub-desktop-<ver>-linux-*.tar.gz` |
 
+> 基于 `main` 分支的每日测试版会同步滚动发布至 [`releases/tag/nightly`](https://github.com/billyplus/agyhub/releases/tag/nightly)。
+
 ### 方式三：Docker / Docker Compose 部署服务端
 
-使用仓库根目录的 [Dockerfile](./Dockerfile) 与 [docker-compose.yml](./docker-compose.yml) 在 VPS / NAS 上一键拉起 `agyhub server`：
+GitHub Container Registry 提供预构建的多架构（`linux/amd64`、`linux/arm64`）镜像：
+
+```bash
+# 最新正式版
+docker pull ghcr.io/billyplus/agyhub:latest
+
+# 每日滚动测试版 (Nightly)
+docker pull ghcr.io/billyplus/agyhub:nightly
+```
+
+也可以使用仓库根目录的 [Dockerfile](./Dockerfile) 与 [docker-compose.yml](./docker-compose.yml) 在 VPS / NAS 上自行构建并拉起 `agyhub server`：
 
 ```bash
 git clone https://github.com/billyplus/agyhub.git

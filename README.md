@@ -91,6 +91,9 @@ curl -fsSL https://raw.githubusercontent.com/billyplus/agyhub/main/scripts/insta
 
 # Include pre-releases / force reinstall
 curl -fsSL https://raw.githubusercontent.com/billyplus/agyhub/main/scripts/install.sh | sh -s -- --prerelease --force
+
+# Install the rolling nightly test build
+curl -fsSL https://raw.githubusercontent.com/billyplus/agyhub/main/scripts/install.sh | sh -s -- --nightly --force
 ```
 
 > [!NOTE]
@@ -105,9 +108,21 @@ Download the archive or installer for your platform from [GitHub Releases](https
 | **CLI (`server` / `agent` / `all`)** | `agyhub-<ver>-windows-*.zip` | `agyhub-<ver>-darwin-*.tar.gz` | `agyhub-<ver>-linux-*.tar.gz` |
 | **Desktop App (Wails v3)** | `AgyHub-desktop-<ver>-windows-*.zip` | `AgyHub-<ver>-darwin-*.dmg` | `AgyHub-desktop-<ver>-linux-*.tar.gz` |
 
+> Daily test builds from `main` are also published as a rolling pre-release at [`releases/tag/nightly`](https://github.com/billyplus/agyhub/releases/tag/nightly).
+
 ### Option 3: Docker / Docker Compose (Control Plane)
 
-Deploy `agyhub server` on a VPS, NAS, or homelab host using [Dockerfile](./Dockerfile) and [docker-compose.yml](./docker-compose.yml):
+Pre-built multi-arch (`linux/amd64`, `linux/arm64`) images are published to GitHub Container Registry:
+
+```bash
+# Latest stable release
+docker pull ghcr.io/billyplus/agyhub:latest
+
+# Daily rolling nightly test build
+docker pull ghcr.io/billyplus/agyhub:nightly
+```
+
+Or build and deploy `agyhub server` on a VPS, NAS, or homelab host using [Dockerfile](./Dockerfile) and [docker-compose.yml](./docker-compose.yml):
 
 ```bash
 git clone https://github.com/billyplus/agyhub.git
