@@ -96,3 +96,26 @@ func TestEmbeddedAssetsExist(t *testing.T) {
 		}
 	}
 }
+
+func TestTokenHUDAssetCapabilities(t *testing.T) {
+	fsys := AssetsFS()
+	data, err := fs.ReadFile(fsys, "plugins/token-hud/index.js")
+	if err != nil {
+		t.Fatalf("failed to read plugins/token-hud/index.js: %v", err)
+	}
+	src := string(data)
+	requiredTokens := []string{
+		"conversation-view",
+		"data-cascade-id",
+		"estimatedTokensUsed",
+		"maxContextTokens",
+		"tokenGroups",
+		"onDidChange",
+		"detachProviderSubscription",
+	}
+	for _, tok := range requiredTokens {
+		if !strings.Contains(src, tok) {
+			t.Fatalf("expected token-hud asset to contain %q", tok)
+		}
+	}
+}

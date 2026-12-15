@@ -4,6 +4,8 @@
 
   const INDICATOR_SELECTOR = '[data-testid="context-usage-indicator"]';
   const PANEL_SELECTOR = '[data-testid="context-usage-panel"]';
+  const CONVERSATION_VIEW_SELECTOR = '[data-testid="conversation-view"]';
+  const ALT_CONVERSATION_SELECTORS = '[data-testid="conversation-view"], [data-testid="subagent-tab-conversation"], [data-testid="side-question-tab-conversation"]';
 
   function formatTokens(n) {
     if (!Number.isFinite(n) || n < 0) return '—';
@@ -14,6 +16,28 @@
     }
     const s = (n / 1e6).toFixed(2);
     return `${s.replace(/\.?0+$/, '')}M`;
+  }
+
+  function toPositiveNumber(v) {
+    if (typeof v === 'number') return Number.isFinite(v) && v > 0 ? v : null;
+    if (typeof v === 'string') {
+      const trimmed = v.trim();
+      if (!trimmed) return null;
+      const n = Number(trimmed);
+      return Number.isFinite(n) && n > 0 ? n : null;
+    }
+    return null;
+  }
+
+  function toNonNegativeNumber(v) {
+    if (typeof v === 'number') return Number.isFinite(v) && v >= 0 ? v : null;
+    if (typeof v === 'string') {
+      const trimmed = v.trim();
+      if (!trimmed) return null;
+      const n = Number(trimmed);
+      return Number.isFinite(n) && n >= 0 ? n : null;
+    }
+    return null;
   }
 
   function isContextSummaryShape(obj) {
@@ -27,29 +51,315 @@
     );
   }
 
+  function isRawContextWindowUsageShape(obj) {
+    if (!obj || typeof obj !== 'object') return false;
+    const estUsed = toPositiveNumber(obj.estimatedTokensUsed ?? obj.estimated_tokens_used);
+    const maxCtx = toPositiveNumber(obj.maxContextTokens ?? obj.max_context_tokens);
+    if (estUsed !== null && maxCtx !== null) return true;
+    return toPositiveNumber(obj.usedTokens) !== null && toPositiveNumber(obj.maxTokens) !== null;
+  }
+
+  function isChatMessagesTokenGroup(group) {
+    return (
+      group &&
+      typeof group === 'object' &&
+      (group.type === 7 || group.type === 'CHAT_MESSAGES' || group.type === 'TOKEN_TYPE_CHAT_MESSAGES')
+    );
+  }
+
+  function detectCompactedFromState(state, cwu) {
+    if (cwu && (cwu.estimatedAfterCompaction || cwu.estimated_after_compaction)) return true;
+    const steps = state && state.trajectorySlice && state.trajectorySlice.stepsInSlice;
+    if (!Array.isArray(steps) || steps.length === 0) return false;
+    const lastStepIndex = typeof (cwu && cwu.lastStepIndex) === 'number' ? cwu.lastStepIndex : null;
+    for (let i = steps.length - 1; i >= 0; i--) {
+      const step = steps[i];
+      if (!step || typeof step !== 'object') continue;
+      const stepIndex = step.metadata && step.metadata.sourceTrajectoryStepInfo && step.metadata.sourceTrajectoryStepInfo.stepIndex;
+      const idx = typeof stepIndex === 'number' ? stepIndex : -1;
+      if (idx >= 0 && lastStepIndex !== null && idx < lastStepIndex) break;
+      const isCheckpoint = step.type === 23 || step.type === 'CHECKPOINT' || step.type === 'CORTEX_STEP_TYPE_CHECKPOINT';
+      const isDone = step.status === 3 || step.status === 'DONE' || step.status === 'CORTEX_STEP_STATUS_DONE';
+      const isIntentOnly = Boolean(step.step && step.step.case === 'checkpoint' && step.step.value && step.step.value.intentOnly);
+      if (idx >= 0 && isCheckpoint && isDone && !isIntentOnly) return true;
+    }
+    return false;
+  }
+
+  function normalizeContextWindowUsage(cwu, opts = {}) {
+    if (!cwu || typeof cwu !== 'object') return null;
+    const usedTokens =
+      toPositiveNumber(cwu.estimatedTokensUsed) ??
+      toPositiveNumber(cwu.estimated_tokens_used) ??
+      toPositiveNumber(cwu.usedTokens);
+    const maxTokens =
+      toPositiveNumber(cwu.maxContextTokens) ??
+      toPositiveNumber(cwu.max_context_tokens) ??
+      toPositiveNumber(cwu.maxTokens);
+    if (usedTokens === null || maxTokens === null) return null;
+
+    const usedFraction = Math.max(0, Math.min(1, usedTokens / maxTokens));
+    const percent = Math.round(usedFraction * 100);
+
+    let instructionTokens = null;
+    let conversationTokens = null;
+    const tokenGroups = Array.isArray(cwu.tokenGroups)
+      ? cwu.tokenGroups
+      : Array.isArray(cwu.token_groups)
+        ? cwu.token_groups
+        : null;
+    if (tokenGroups && tokenGroups.length > 0) {
+      let chatSum = 0;
+      for (const g of tokenGroups) {
+        if (isChatMessagesTokenGroup(g)) {
+          chatSum += toNonNegativeNumber(g.numTokens ?? g.num_tokens) ?? 0;
+        }
+      }
+      conversationTokens = Math.min(chatSum, usedTokens);
+      instructionTokens = Math.max(0, usedTokens - conversationTokens);
+    } else {
+      const inst = toNonNegativeNumber(cwu.instructionTokens);
+      const conv = toNonNegativeNumber(cwu.conversationTokens);
+      if (inst !== null && conv !== null) {
+        instructionTokens = inst;
+        conversationTokens = conv;
+      }
+    }
+
+    const freeTokens = toNonNegativeNumber(cwu.freeTokens) ?? Math.max(0, maxTokens - usedTokens);
+    const compacted = Boolean(
+      opts.compacted || cwu.compactedSinceLastCall || detectCompactedFromState(opts.state, cwu)
+    );
+
+    return {
+      percent,
+      usedFraction,
+      usedTokens,
+      maxTokens,
+      instructionTokens,
+      conversationTokens,
+      freeTokens,
+      compacted,
+      source: opts.source || 'state',
+    };
+  }
+
+  function getReactFiber(el) {
+    if (!el) return null;
+    try {
+      const keys = Object.keys(el);
+      const fiberKey = keys.find((k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
+      return fiberKey ? el[fiberKey] : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function isTrajectoriesContextValue(val) {
+    return Boolean(
+      val &&
+      typeof val === 'object' &&
+      typeof val.peek === 'function' &&
+      typeof val.getAgentStates === 'function'
+    );
+  }
+
+  function collectConversationCandidates(selector) {
+    const els = document.querySelectorAll(selector);
+    const out = [];
+    for (const el of els) {
+      const cascadeId = (el.getAttribute && el.getAttribute('data-cascade-id') || '').trim();
+      if (!cascadeId || cascadeId === 'conversation') continue;
+      out.push({ el, cascadeId });
+    }
+    return out;
+  }
+
+  function isElementVisible(el) {
+    if (!el || typeof el.getBoundingClientRect !== 'function') return false;
+    try {
+      const r = el.getBoundingClientRect();
+      return Boolean(r && r.width > 0 && r.height > 0);
+    } catch {
+      return false;
+    }
+  }
+
+  function findActiveConversationTarget() {
+    let candidates = collectConversationCandidates(CONVERSATION_VIEW_SELECTOR);
+    if (candidates.length === 0) {
+      candidates = collectConversationCandidates(ALT_CONVERSATION_SELECTORS);
+    }
+    if (candidates.length === 0) return null;
+    if (candidates.length === 1) return candidates[0];
+
+    const visible = candidates.filter((c) => isElementVisible(c.el));
+    const pool = visible.length > 0 ? visible : candidates;
+
+    const activeEl = document.activeElement;
+    if (activeEl) {
+      const activeMatch = pool.find((c) => {
+        if (typeof c.el.contains === 'function' && c.el.contains(activeEl)) return true;
+        const pane = typeof c.el.closest === 'function' ? c.el.closest('[data-pane-id]') : null;
+        return Boolean(pane && typeof pane.contains === 'function' && pane.contains(activeEl));
+      });
+      if (activeMatch) return activeMatch;
+    }
+
+    const focusedPaneMatch = pool.find((c) => {
+      if (typeof c.el.closest !== 'function') return true;
+      return !c.el.closest('[data-pane-unfocused]');
+    });
+    return focusedPaneMatch || pool[0];
+  }
+
+  function extractUsageFromFiberHookValue(raw, cascadeId) {
+    const candidates = Array.isArray(raw) ? [raw, raw[0]] : [raw];
+    for (const item of candidates) {
+      if (!item || typeof item !== 'object') continue;
+      if (typeof item.getState === 'function' && typeof item.onDidChange === 'function') {
+        try {
+          const st = item.getState();
+          if (
+            st &&
+            typeof st === 'object' &&
+            (!cascadeId || !st.conversationId || st.conversationId === cascadeId) &&
+            (st.conversationId === cascadeId || isRawContextWindowUsageShape(st.contextWindowUsage))
+          ) {
+            return { provider: item, state: st, source: 'fiber-provider' };
+          }
+        } catch {
+          // Ignore incompatible getState implementations.
+        }
+      }
+      if (item._providerState && typeof item._providerState === 'object') {
+        const st = item._providerState;
+        if (
+          (!cascadeId || !st.conversationId || st.conversationId === cascadeId) &&
+          isRawContextWindowUsageShape(st.contextWindowUsage)
+        ) {
+          return { provider: null, state: st, source: 'fiber-state' };
+        }
+      }
+    }
+    return null;
+  }
+
+  function findTrajectoriesContextInTree(rootEl) {
+    const startFiber = getReactFiber(rootEl);
+    if (!startFiber) return null;
+    try {
+      const queue = [startFiber];
+      let visited = 0;
+      while (queue.length > 0 && visited < 400) {
+        const fiber = queue.shift();
+        if (!fiber) continue;
+        visited++;
+        const val = fiber.memoizedProps && fiber.memoizedProps.value;
+        if (isTrajectoriesContextValue(val)) return val;
+        if (fiber.child) queue.push(fiber.child);
+        if (fiber.sibling) queue.push(fiber.sibling);
+      }
+    } catch {
+      // Ignore React Fiber traversal errors.
+    }
+    return null;
+  }
+
+  function resolveProviderFromTrajectoriesContext(ctxVal, cascadeId) {
+    if (!ctxVal || !cascadeId) return null;
+    try {
+      let provider = typeof ctxVal.peek === 'function' ? ctxVal.peek(cascadeId) : null;
+      if (!provider && typeof ctxVal.getAgentStates === 'function') {
+        const states = ctxVal.getAgentStates();
+        const entry = states && typeof states.get === 'function' ? states.get(cascadeId) : null;
+        provider = entry && entry.provider ? entry.provider : null;
+      }
+      if (provider && typeof provider.getState === 'function') {
+        return { provider, state: provider.getState(), source: 'provider' };
+      }
+    } catch {
+      // Ignore provider read errors.
+    }
+    return null;
+  }
+
+  function findAgentStateProviderFromFiber(startEl, cascadeId) {
+    if (!startEl || !cascadeId) return null;
+    let fallbackHit = null;
+    let sawTrajectoriesCtx = false;
+    try {
+      let fiber = getReactFiber(startEl);
+      for (let depth = 0; fiber && depth < 160; depth++, fiber = fiber.return) {
+        const propVal = fiber.memoizedProps && fiber.memoizedProps.value;
+        if (isTrajectoriesContextValue(propVal)) {
+          sawTrajectoriesCtx = true;
+          const direct = resolveProviderFromTrajectoriesContext(propVal, cascadeId);
+          if (direct) return direct;
+        }
+        let hook = fiber.memoizedState;
+        for (let h = 0; hook && h < 32; h++, hook = hook.next) {
+          const hit = extractUsageFromFiberHookValue(hook.memoizedState, cascadeId);
+          if (hit) {
+            if (hit.state && isRawContextWindowUsageShape(hit.state.contextWindowUsage)) {
+              return hit;
+            }
+            if (!fallbackHit && hit.provider) {
+              fallbackHit = hit;
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore React internals differences.
+    }
+    if (!sawTrajectoriesCtx) {
+      const rootEl = document.getElementById('root') || document.body;
+      const treeCtx = findTrajectoriesContextInTree(rootEl);
+      const direct = resolveProviderFromTrajectoriesContext(treeCtx, cascadeId);
+      if (direct) return direct;
+    }
+    return fallbackHit;
+  }
+
   // Shape-based read from ancestor React Fiber of [data-testid="context-usage-indicator"].
   // Does not depend on any minified component/variable name; safely falls back to DOM aria-label.
   function readFiberSummary(el) {
     if (!el) return null;
     try {
-      const keys = Object.keys(el);
-      const fiberKey = keys.find((k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
-      if (!fiberKey) return null;
-
-      let fiber = el[fiberKey];
-      for (let depth = 0; fiber && depth < 18; depth++, fiber = fiber.return) {
+      let fiber = getReactFiber(el);
+      for (let depth = 0; fiber && depth < 30; depth++, fiber = fiber.return) {
         const props = fiber.memoizedProps;
         if (props && typeof props === 'object') {
           if (isContextSummaryShape(props.summary)) return props.summary;
           if (isContextSummaryShape(props)) return props;
         }
         let hook = fiber.memoizedState;
-        for (let h = 0; hook && h < 12; h++, hook = hook.next) {
+        for (let h = 0; hook && h < 24; h++, hook = hook.next) {
           const val = hook.memoizedState;
-          if (isContextSummaryShape(val)) return val;
-          if (val && typeof val === 'object') {
-            if (isContextSummaryShape(val.current)) return val.current;
-            if (isContextSummaryShape(val.value)) return val.value;
+          const candidates = Array.isArray(val) ? [val, val[0]] : [val];
+          for (const c of candidates) {
+            if (!c || typeof c !== 'object') continue;
+            if (isContextSummaryShape(c)) return c;
+            if (isContextSummaryShape(c.current)) return c.current;
+            if (isContextSummaryShape(c.value)) return c.value;
+            if (isContextSummaryShape(c._resultCache && c._resultCache.value)) return c._resultCache.value;
+            if (c._providerState && isRawContextWindowUsageShape(c._providerState.contextWindowUsage)) {
+              return normalizeContextWindowUsage(c._providerState.contextWindowUsage, {
+                state: c._providerState,
+                source: 'live',
+              });
+            }
+            if (typeof c.getState === 'function') {
+              try {
+                const st = c.getState();
+                if (st && isRawContextWindowUsageShape(st.contextWindowUsage)) {
+                  return normalizeContextWindowUsage(st.contextWindowUsage, { state: st, source: 'live' });
+                }
+              } catch {
+                // Ignore non-provider getState.
+              }
+            }
           }
         }
       }
@@ -676,20 +986,34 @@
         }
       });
 
+      const nativeActionBtn = root.querySelector('[data-action="native"]');
+      let activeCascadeId = null;
+      let subscribedProvider = null;
+      let subscribedCascadeId = null;
+      let providerSub = null;
+
       summaryBtn.addEventListener('click', () => {
         expanded = !expanded;
         detailsEl.hidden = !expanded;
         summaryBtn.setAttribute('aria-expanded', String(expanded));
-        if (expanded) populateQuickTheme();
+        if (expanded) {
+          populateQuickTheme();
+          if (nativeActionBtn) {
+            nativeActionBtn.hidden = !document.querySelector(INDICATOR_SELECTOR);
+          }
+        }
         requestAnimationFrame(clampCurrentPosition);
       });
 
-      root.querySelector('[data-action="native"]').addEventListener('click', () => {
-        const nativeBtn = document.querySelector(INDICATOR_SELECTOR);
-        if (nativeBtn && typeof nativeBtn.click === 'function') {
-          nativeBtn.click();
-        }
-      });
+      if (nativeActionBtn) {
+        nativeActionBtn.hidden = !document.querySelector(INDICATOR_SELECTOR);
+        nativeActionBtn.addEventListener('click', () => {
+          const nativeBtn = document.querySelector(INDICATOR_SELECTOR);
+          if (nativeBtn && typeof nativeBtn.click === 'function') {
+            nativeBtn.click();
+          }
+        });
+      }
 
       root.querySelector('[data-action="compact"]').addEventListener('click', () => {
         compact = !compact;
@@ -775,13 +1099,92 @@
         }
       }
 
-      function scanIndicator() {
-        const el = document.querySelector(INDICATOR_SELECTOR);
-        const parsed = parseIndicatorDOM(el);
-        if (parsed) {
-          latestUsage = parsed;
-          renderUsage(parsed);
-        } else if (!el && latestUsage) {
+      function detachProviderSubscription() {
+        if (providerSub) {
+          try {
+            if (typeof providerSub.dispose === 'function') {
+              providerSub.dispose();
+            } else if (typeof providerSub === 'function') {
+              providerSub();
+            }
+          } catch {
+            // Ignore cleanup errors.
+          }
+        }
+        providerSub = null;
+        subscribedProvider = null;
+        subscribedCascadeId = null;
+      }
+
+      function syncProviderSubscription(provider, cascadeId) {
+        if (!provider || typeof provider.onDidChange !== 'function') return;
+        if (provider === subscribedProvider && cascadeId === subscribedCascadeId) return;
+        detachProviderSubscription();
+        subscribedProvider = provider;
+        subscribedCascadeId = cascadeId;
+        try {
+          providerSub = provider.onDidChange((state) => {
+            if (subscribedProvider !== provider) return;
+            const cwu = state && state.contextWindowUsage;
+            const usage = cwu ? normalizeContextWindowUsage(cwu, { state, source: 'provider' }) : null;
+            if (usage) {
+              latestUsage = usage;
+              renderUsage(usage);
+            } else if (!document.querySelector(INDICATOR_SELECTOR) && latestUsage && latestUsage.source !== 'fetch') {
+              latestUsage = null;
+              renderUsage(null);
+            }
+          });
+        } catch {
+          detachProviderSubscription();
+        }
+      }
+
+      function scanUsage() {
+        const indicatorEl = document.querySelector(INDICATOR_SELECTOR);
+        if (nativeActionBtn) {
+          nativeActionBtn.hidden = !indicatorEl;
+        }
+
+        const target = findActiveConversationTarget();
+        const nextCascadeId = target ? target.cascadeId : null;
+        const switched = nextCascadeId !== activeCascadeId;
+        activeCascadeId = nextCascadeId;
+
+        if (target) {
+          const hit = findAgentStateProviderFromFiber(target.el, target.cascadeId);
+          if (hit && hit.provider) {
+            syncProviderSubscription(hit.provider, target.cascadeId);
+          } else if (switched) {
+            detachProviderSubscription();
+          }
+
+          const cwu = hit && hit.state && hit.state.contextWindowUsage;
+          const usage = cwu ? normalizeContextWindowUsage(cwu, { state: hit.state, source: hit.source }) : null;
+          if (usage) {
+            latestUsage = usage;
+            renderUsage(usage);
+            return;
+          }
+        } else {
+          detachProviderSubscription();
+        }
+
+        if (indicatorEl) {
+          const parsed = parseIndicatorDOM(indicatorEl);
+          if (parsed) {
+            latestUsage = parsed;
+            renderUsage(parsed);
+            return;
+          }
+        }
+
+        if (!target && !indicatorEl) {
+          if (latestUsage !== null) {
+            latestUsage = null;
+            renderUsage(null);
+          }
+        } else if (switched || (latestUsage && latestUsage.source !== 'fetch')) {
           latestUsage = null;
           renderUsage(null);
         }
@@ -789,23 +1192,21 @@
 
       // Supplementary JSON transport tap for fallback gRPC-Web JSON mode.
       const unsubFetch = ctx.onFetchResponse(({ text }) => {
-        if (!text || !text.includes('contextWindowUsage')) return;
+        if (
+          !text ||
+          (!text.includes('contextWindowUsage') &&
+            !text.includes('context_window_usage') &&
+            !text.includes('estimatedTokensUsed') &&
+            !text.includes('estimated_tokens_used'))
+        ) {
+          return;
+        }
         try {
           const parsed = JSON.parse(text);
           const cwu = findContextWindowUsage(parsed, 0);
-          if (cwu && typeof cwu.usedTokens === 'number' && typeof cwu.maxTokens === 'number' && cwu.maxTokens > 0) {
-            const frac = Math.min(1, cwu.usedTokens / cwu.maxTokens);
-            latestUsage = {
-              percent: Math.round(frac * 100),
-              usedFraction: frac,
-              usedTokens: cwu.usedTokens,
-              maxTokens: cwu.maxTokens,
-              instructionTokens: null,
-              conversationTokens: null,
-              freeTokens: Math.max(0, cwu.maxTokens - cwu.usedTokens),
-              compacted: false,
-              source: 'fetch',
-            };
+          const usage = normalizeContextWindowUsage(cwu, { source: 'fetch' });
+          if (usage) {
+            latestUsage = usage;
             renderUsage(latestUsage);
           }
         } catch {
@@ -814,9 +1215,22 @@
       });
 
       function findContextWindowUsage(obj, depth) {
-        if (!obj || typeof obj !== 'object' || depth > 5) return null;
+        if (!obj || typeof obj !== 'object' || depth > 6) return null;
         if (obj.contextWindowUsage && typeof obj.contextWindowUsage === 'object') {
           return obj.contextWindowUsage;
+        }
+        if (obj.context_window_usage && typeof obj.context_window_usage === 'object') {
+          return obj.context_window_usage;
+        }
+        if (isRawContextWindowUsageShape(obj)) {
+          return obj;
+        }
+        if (Array.isArray(obj)) {
+          for (const item of obj) {
+            const found = findContextWindowUsage(item, depth + 1);
+            if (found) return found;
+          }
+          return null;
         }
         for (const key of Object.keys(obj)) {
           const found = findContextWindowUsage(obj[key], depth + 1);
@@ -835,7 +1249,7 @@
         scanScheduled = true;
         requestAnimationFrame(() => {
           scanScheduled = false;
-          scanIndicator();
+          scanUsage();
         });
       }
 
@@ -853,14 +1267,14 @@
 
       ctx.onReady(() => {
         restorePosition();
-        scanIndicator();
+        scanUsage();
         const rootEl = document.getElementById('root') || document.body;
         if (rootEl) {
           domObserver.observe(rootEl, {
             childList: true,
             subtree: true,
             attributes: true,
-            attributeFilter: ['aria-label', 'stroke-dashoffset'],
+            attributeFilter: ['aria-label', 'stroke-dashoffset', 'data-cascade-id', 'data-pane-unfocused'],
           });
         }
         themeObserver.observe(document.documentElement, {
@@ -870,7 +1284,7 @@
       });
 
       const pollTimer = window.setInterval(() => {
-        if (!document.hidden) scanIndicator();
+        if (!document.hidden) scanUsage();
       }, 1500);
 
       window.addEventListener('resize', onResize);
@@ -882,6 +1296,7 @@
         window.clearInterval(pollTimer);
         window.removeEventListener('resize', onResize);
         window.removeEventListener('agyhub-ext:theme-changed', onThemeChanged);
+        detachProviderSubscription();
         unsubFetch();
         overlay.destroy();
       };
