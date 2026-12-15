@@ -81,6 +81,29 @@
       --nb-muted: #94a3b8;
       --nb-border: rgba(148, 163, 184, 0.2);
     }
+    .pill.liquid-glass {
+      --nb-fg: #E3E2E7;
+      --nb-muted: #8B91A0;
+      font-family: "Instrument Sans", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+      background: rgba(41, 42, 46, 0.60);
+      backdrop-filter: blur(24px) saturate(180%);
+      -webkit-backdrop-filter: blur(24px) saturate(180%);
+      border: 1px solid color-mix(in oklab, var(--node-accent, #AAC7FF) 36%, rgba(255, 255, 255, 0.14));
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 8px 24px -8px rgba(0, 0, 0, 0.5);
+      transition: opacity 120ms cubic-bezier(0.2, 0, 0, 1), transform 120ms cubic-bezier(0.2, 0, 0, 1), background-color 120ms cubic-bezier(0.2, 0, 0, 1), border-color 120ms cubic-bezier(0.2, 0, 0, 1);
+    }
+    .pill.liquid-glass:hover {
+      background: rgba(52, 53, 57, 0.68);
+      border-color: rgba(255, 255, 255, 0.22);
+    }
+    .pill.liquid-glass .os {
+      font-family: "Spline Sans Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+      .pill.liquid-glass {
+        background: #292A2E;
+      }
+    }
     .pill.minimized {
       padding: 5px;
       opacity: 0.72;
@@ -195,11 +218,14 @@
 
       function syncColorMode() {
         const html = document.documentElement;
+        const theme = html.getAttribute('data-agyhub-theme');
         const cs = html.style.colorScheme || window.getComputedStyle(html).colorScheme || '';
-        const isLight = html.getAttribute('data-agyhub-theme') === 'soft-light' ||
-          (cs.includes('light') && !cs.includes('dark') && !html.classList.contains('dark'));
+        const isLiquidGlass = theme === 'liquid-glass';
+        const isLight = theme === 'soft-light' ||
+          (!isLiquidGlass && cs.includes('light') && !cs.includes('dark') && !html.classList.contains('dark'));
         pill.classList.toggle('light', isLight);
         pill.classList.toggle('dark', !isLight);
+        pill.classList.toggle('liquid-glass', isLiquidGlass);
       }
 
       syncColorMode();

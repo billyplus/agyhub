@@ -175,6 +175,69 @@
       --hud-track: rgba(255, 255, 255, 0.12);
       --hud-btn-hover: rgba(255, 255, 255, 0.08);
     }
+    .hud.liquid-glass {
+      --hud-bg: #292A2E;
+      --hud-border: rgba(255, 255, 255, 0.12);
+      --hud-fg: #E3E2E7;
+      --hud-muted: #8B91A0;
+      --hud-track: rgba(255, 255, 255, 0.12);
+      --hud-btn-hover: rgba(170, 199, 255, 0.12);
+      font-family: "Instrument Sans", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+      border-radius: 24px;
+      background: rgba(41, 42, 46, 0.60);
+      backdrop-filter: blur(24px) saturate(180%);
+      -webkit-backdrop-filter: blur(24px) saturate(180%);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 12px 32px -12px rgba(0, 0, 0, 0.55);
+      transition: background-color 120ms cubic-bezier(0.2, 0, 0, 1), border-color 120ms cubic-bezier(0.2, 0, 0, 1), opacity 120ms cubic-bezier(0.2, 0, 0, 1);
+    }
+    .hud.liquid-glass:hover {
+      background: rgba(52, 53, 57, 0.68);
+      border-color: rgba(255, 255, 255, 0.20);
+    }
+    .hud.liquid-glass[data-level="warn"] {
+      border-color: rgba(255, 214, 10, 0.55);
+    }
+    .hud.liquid-glass[data-level="danger"] {
+      border-color: rgba(255, 180, 170, 0.68);
+      box-shadow: inset 0 1px 0 rgba(255, 180, 170, 0.22), 0 12px 32px -10px rgba(255, 180, 170, 0.24);
+    }
+    .hud.liquid-glass .drag-handle:hover,
+    .hud.liquid-glass .drag-handle:focus-visible,
+    .hud.liquid-glass .summary-btn:focus-visible {
+      outline-color: #AAC7FF;
+    }
+    .hud.liquid-glass .pct,
+    .hud.liquid-glass .tok-text,
+    .hud.liquid-glass .kv-val {
+      font-family: "Spline Sans Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    .hud.liquid-glass .seg-inst,
+    .hud.liquid-glass .dot-inst {
+      background: #68D3FF;
+    }
+    .hud.liquid-glass .seg-conv,
+    .hud.liquid-glass .dot-conv {
+      background: #C2C1FF;
+    }
+    .hud.liquid-glass .action-btn {
+      border-color: rgba(255, 255, 255, 0.12);
+      border-radius: 10px;
+      transition: background-color 120ms cubic-bezier(0.2, 0, 0, 1), border-color 120ms cubic-bezier(0.2, 0, 0, 1);
+    }
+    .hud.liquid-glass .action-btn:hover {
+      border-color: rgba(170, 199, 255, 0.35);
+    }
+    .hud.liquid-glass .theme-select {
+      border-color: rgba(255, 255, 255, 0.12);
+      border-radius: 6px;
+      background: #1E1F23;
+    }
+    @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+      .hud.liquid-glass {
+        background: #292A2E;
+      }
+    }
     .hud[data-level="warn"] {
       border-color: rgba(251, 191, 36, 0.6);
     }
@@ -327,8 +390,8 @@
       background: var(--hud-track);
       gap: 1px;
     }
-    .seg-inst { background: #38bdf8; }
-    .seg-conv { background: #a78bfa; }
+    .seg-inst, .dot-inst { background: #38bdf8; }
+    .seg-conv, .dot-conv { background: #a78bfa; }
     .kv-grid {
       display: grid;
       grid-template-columns: 1fr auto;
@@ -437,8 +500,8 @@
         <div class="kv-grid">
           <span class="kv-label">上下文已用</span><span class="kv-val" data-field="used">—</span>
           <span class="kv-label">上下文上限</span><span class="kv-val" data-field="max">—</span>
-          <span class="kv-label"><span class="dot" style="background:#38bdf8"></span>系统/指令</span><span class="kv-val" data-field="inst">—</span>
-          <span class="kv-label"><span class="dot" style="background:#a78bfa"></span>对话消息</span><span class="kv-val" data-field="conv">—</span>
+          <span class="kv-label"><span class="dot dot-inst"></span>系统/指令</span><span class="kv-val" data-field="inst">—</span>
+          <span class="kv-label"><span class="dot dot-conv"></span>对话消息</span><span class="kv-val" data-field="conv">—</span>
           <span class="kv-label">剩余可用</span><span class="kv-val" data-field="free">—</span>
         </div>
         <div class="theme-row" hidden>
@@ -505,11 +568,14 @@
 
       function syncColorMode() {
         const html = document.documentElement;
+        const theme = html.getAttribute('data-agyhub-theme');
         const cs = html.style.colorScheme || window.getComputedStyle(html).colorScheme || '';
-        const isLight = html.getAttribute('data-agyhub-theme') === 'soft-light' ||
-          (cs.includes('light') && !cs.includes('dark') && !html.classList.contains('dark'));
+        const isLiquidGlass = theme === 'liquid-glass';
+        const isLight = theme === 'soft-light' ||
+          (!isLiquidGlass && cs.includes('light') && !cs.includes('dark') && !html.classList.contains('dark'));
         hud.classList.toggle('light', isLight);
         hud.classList.toggle('dark', !isLight);
+        hud.classList.toggle('liquid-glass', isLiquidGlass);
       }
 
       function applyDefaultPosition() {
@@ -660,9 +726,10 @@
       }
 
       function renderUsage(u) {
+        const isLG = hud.classList.contains('liquid-glass');
         if (!u) {
           hud.setAttribute('data-level', 'idle');
-          hud.style.setProperty('--level-color', '#94a3b8');
+          hud.style.setProperty('--level-color', isLG ? '#8B91A0' : '#94a3b8');
           pctEl.textContent = 'Ctx';
           tokEl.textContent = '等待会话';
           compactedTag.hidden = true;
@@ -675,7 +742,9 @@
 
         const pct = Math.max(0, Math.min(100, Math.round(u.percent)));
         const level = pct >= warnThreshold ? 'danger' : pct >= Math.max(50, warnThreshold - 15) ? 'warn' : 'ok';
-        const color = level === 'danger' ? '#f87171' : level === 'warn' ? '#fbbf24' : '#34d399';
+        const color = isLG
+          ? (level === 'danger' ? '#FFB4AA' : level === 'warn' ? '#FFD60A' : '#30D158')
+          : (level === 'danger' ? '#f87171' : level === 'warn' ? '#fbbf24' : '#34d399');
         hud.setAttribute('data-level', level);
         hud.style.setProperty('--level-color', color);
 
@@ -771,12 +840,16 @@
       }
 
       const domObserver = new MutationObserver(scheduleScan);
-      const themeObserver = new MutationObserver(syncColorMode);
-      const onResize = () => clampCurrentPosition();
       const onThemeChanged = () => {
         syncColorMode();
+        renderUsage(latestUsage);
         if (expanded) populateQuickTheme();
       };
+      const themeObserver = new MutationObserver(() => {
+        syncColorMode();
+        renderUsage(latestUsage);
+      });
+      const onResize = () => clampCurrentPosition();
 
       ctx.onReady(() => {
         restorePosition();
