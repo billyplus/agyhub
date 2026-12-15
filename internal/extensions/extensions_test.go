@@ -1,6 +1,7 @@
 package extensions
 
 import (
+	"io/fs"
 	"strings"
 	"testing"
 
@@ -82,6 +83,16 @@ func TestEmbeddedAssetsExist(t *testing.T) {
 		_ = f.Close()
 		if err != nil || info.Size() == 0 {
 			t.Fatalf("embedded asset %s must be non-empty", p)
+		}
+	}
+
+	for _, p := range []string{"runtime.js", "plugins/theme/index.js", "plugins/theme/theme.css"} {
+		data, err := fs.ReadFile(fsys, p)
+		if err != nil {
+			t.Fatalf("failed to read %s: %v", p, err)
+		}
+		if !strings.Contains(string(data), "liquid-glass") {
+			t.Fatalf("expected %s to include liquid-glass preset", p)
 		}
 	}
 }

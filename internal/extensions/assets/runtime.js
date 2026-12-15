@@ -2,7 +2,7 @@
   if (window.__AGYHUB_EXT__) return;
 
   const STORAGE_PREFIX = 'agyhub_ext:';
-  const DARK_THEMES = new Set(['midnight', 'catppuccin-mocha', 'nord', 'tokyo-night']);
+  const DARK_THEMES = new Set(['liquid-glass', 'midnight', 'catppuccin-mocha', 'nord', 'tokyo-night']);
   const LIGHT_THEMES = new Set(['soft-light']);
 
   function readBootstrap() {

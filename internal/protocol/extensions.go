@@ -78,6 +78,7 @@ func DefaultExtensionsConfig() ExtensionsConfig {
 
 var allowedThemePresets = map[string]bool{
 	"default":          true,
+	"liquid-glass":     true,
 	"midnight":         true,
 	"catppuccin-mocha": true,
 	"nord":             true,

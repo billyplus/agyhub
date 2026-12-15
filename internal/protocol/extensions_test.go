@@ -63,4 +63,19 @@ func TestNormalizeExtensionsConfig(t *testing.T) {
 	if custom.Plugins[PluginTheme].Options["preset"] == "nord" {
 		t.Fatal("Clone() must deep copy plugin options map")
 	}
+
+	lg := NormalizeExtensionsConfig(ExtensionsConfig{
+		Enabled: true,
+		Plugins: map[string]PluginConfig{
+			PluginTheme: {
+				Enabled: true,
+				Options: map[string]any{
+					"preset": "liquid-glass",
+				},
+			},
+		},
+	})
+	if got := lg.Plugins[PluginTheme].Options["preset"]; got != "liquid-glass" {
+		t.Fatalf("expected liquid-glass preset to be preserved, got %v", got)
+	}
 }

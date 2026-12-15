@@ -4,12 +4,31 @@
 
   const PRESETS = [
     { id: 'default', label: '原生默认', mode: 'auto' },
+    { id: 'liquid-glass', label: 'Liquid Glass', mode: 'dark' },
     { id: 'midnight', label: '深空蓝黑', mode: 'dark' },
     { id: 'catppuccin-mocha', label: 'Catppuccin Mocha', mode: 'dark' },
     { id: 'nord', label: 'Nord 极光', mode: 'dark' },
     { id: 'tokyo-night', label: 'Tokyo Night', mode: 'dark' },
     { id: 'soft-light', label: '柔光浅色', mode: 'light' },
   ];
+
+  const LIQUID_GLASS_FONT_URL =
+    'https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=Red+Hat+Text:wght@500;600;700&family=Spline+Sans+Mono:wght@400;500;600&display=swap';
+
+  function syncThemeFonts(presetId) {
+    const existing = document.querySelector('link[data-agyhub-font="liquid-glass"]');
+    if (presetId === 'liquid-glass') {
+      if (!existing) {
+        const link = document.createElement('link');
+        link.rel = 'stylesheet';
+        link.href = LIQUID_GLASS_FONT_URL;
+        link.setAttribute('data-agyhub-font', 'liquid-glass');
+        (document.head || document.documentElement).appendChild(link);
+      }
+    } else if (existing) {
+      existing.remove();
+    }
+  }
 
   const PRESET_MAP = new Map(PRESETS.map((p) => [p.id, p]));
 
@@ -54,6 +73,8 @@
               root.classList.add('light');
             }
           }
+
+          syncThemeFonts(meta.id);
 
           if (Number.isFinite(fontScale) && fontScale !== 100) {
             root.style.setProperty('--agyhub-font-scale', `${fontScale}%`);
@@ -105,6 +126,7 @@
 
       return () => {
         observer.disconnect();
+        syncThemeFonts('default');
         delete window.__AGYHUB_THEME__;
       };
     },
