@@ -2,6 +2,7 @@
 set -euo pipefail
 
 VERSION="${1:-0.1.0}"
+ASSET_VERSION="${ASSET_VERSION:-$VERSION}"
 ARCH="${ARCH:-$(uname -m)}"
 if [[ "$ARCH" == "x86_64" ]]; then
   GOARCH="amd64"
@@ -14,7 +15,7 @@ fi
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN_DIR="$ROOT/bin"
 APP_DIR="$BIN_DIR/AgyHub.app"
-DMG_PATH="$BIN_DIR/AgyHub-${VERSION}-darwin-${GOARCH}.dmg"
+DMG_PATH="$BIN_DIR/AgyHub-${ASSET_VERSION}-darwin-${GOARCH}.dmg"
 
 if [[ "${SKIP_WEB_BUILD:-0}" != "1" ]]; then
   echo "==> Building Web UI..."

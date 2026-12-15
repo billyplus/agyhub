@@ -43,6 +43,7 @@ Usage:
 Options:
   -v, --version <ver>   Install a specific version/tag (e.g. v0.1.0 or 0.1.0)
   -d, --install-dir <p> Directory to install agyhub binary (default: auto-detect or /usr/local/bin)
+      --nightly         Install the rolling nightly pre-release build
       --prerelease      Include pre-releases when resolving latest version
   -f, --force           Reinstall even if the target version is already installed
       --no-restart      Do not automatically restart systemd service after update
@@ -72,6 +73,10 @@ parse_args() {
                 ;;
             --prerelease)
                 INCLUDE_PRERELEASE=1
+                shift
+                ;;
+            --nightly)
+                TARGET_VERSION="nightly"
                 shift
                 ;;
             -f|--force)
@@ -178,6 +183,13 @@ get_installed_version() {
     ver_out="$(printf "%s" "$ver_out" | awk '{print $NF}')"
     ver_out="${ver_out#v}"
     printf "%s" "$ver_out"
+}
+
+format_ver() {
+    case "$1" in
+        ""|nightly*|v*) printf "%s" "$1" ;;
+        *)              printf "v%s" "$1" ;;
+    esac
 }
 
 resolve_latest_tag() {
@@ -295,7 +307,10 @@ main() {
     CURRENT_VERSION="$(get_installed_version "$TARGET_BIN")"
 
     if [ -n "$TARGET_VERSION" ]; then
-        TAG="v${TARGET_VERSION#v}"
+        case "$TARGET_VERSION" in
+            nightly|v*) TAG="$TARGET_VERSION" ;;
+            *)          TAG="v${TARGET_VERSION}" ;;
+        esac
     else
         info "Checking latest release for ${REPO}..."
         TAG="$(resolve_latest_tag)"
@@ -303,14 +318,14 @@ main() {
     VERSION="${TAG#v}"
 
     if [ -n "$CURRENT_VERSION" ]; then
-        info "Installed version: v${CURRENT_VERSION} (${TARGET_BIN})"
+        info "Installed version: $(format_ver "$CURRENT_VERSION") (${TARGET_BIN})"
         if [ "$CURRENT_VERSION" = "$VERSION" ] && [ "$FORCE_INSTALL" -eq 0 ]; then
-            ok "agyhub is already up to date (v${VERSION})."
+            ok "agyhub is already up to date ($(format_ver "$VERSION"))."
             exit 0
         fi
-        info "Updating agyhub: v${CURRENT_VERSION} -> v${VERSION} (${OS}/${ARCH})..."
+        info "Updating agyhub: $(format_ver "$CURRENT_VERSION") -> $(format_ver "$VERSION") (${OS}/${ARCH})..."
     else
-        info "Installing agyhub v${VERSION} (${OS}/${ARCH}) to ${TARGET_BIN}..."
+        info "Installing agyhub $(format_ver "$VERSION") (${OS}/${ARCH}) to ${TARGET_BIN}..."
     fi
 
     ARCHIVE="agyhub-${VERSION}-${OS}-${ARCH}.tar.gz"
@@ -346,7 +361,7 @@ main() {
     run_priv mv -f "$STAGE_BIN" "$TARGET_BIN"
 
     NEW_VER="$(get_installed_version "$TARGET_BIN")"
-    ok "Installed agyhub v${NEW_VER:-$VERSION} at ${TARGET_BIN}"
+    ok "Installed agyhub $(format_ver "${NEW_VER:-$VERSION}") at ${TARGET_BIN}"
 
     if [ -n "$CURRENT_VERSION" ]; then
         handle_post_update_restart
