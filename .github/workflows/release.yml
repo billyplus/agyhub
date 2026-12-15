@@ -30,14 +30,77 @@ on:
         required: false
         default: true
         type: boolean
+      publish_docker:
+        description: "Build and push multi-arch Docker image to GHCR"
+        required: false
+        default: true
+        type: boolean
       prerelease:
         description: "Mark GitHub Release as pre-release"
+        required: false
+        default: false
+        type: boolean
+  workflow_call:
+    inputs:
+      version:
+        description: "Build version embedded into binaries and Docker image (e.g. 0.1.0 or nightly-20261215-abc1234)"
+        required: false
+        default: ""
+        type: string
+      tag:
+        description: "Git tag / GitHub Release tag (defaults to v<version>)"
+        required: false
+        default: ""
+        type: string
+      asset_version:
+        description: "Version string used in release archive filenames (defaults to <version>)"
+        required: false
+        default: ""
+        type: string
+      release_name:
+        description: "GitHub Release title (defaults to <tag>)"
+        required: false
+        default: ""
+        type: string
+      release_body:
+        description: "Custom GitHub Release body markdown (uses auto-generated notes if empty)"
+        required: false
+        default: ""
+        type: string
+      target:
+        description: "Build targets: all, cli, or desktop"
+        required: false
+        default: "all"
+        type: string
+      run_tests:
+        description: "Run Go unit tests before building"
+        required: false
+        default: true
+        type: boolean
+      publish_release:
+        description: "Publish GitHub Release after build completes"
+        required: false
+        default: true
+        type: boolean
+      publish_docker:
+        description: "Build and push multi-arch Docker image to GHCR"
+        required: false
+        default: true
+        type: boolean
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        required: false
+        default: false
+        type: boolean
+      is_nightly:
+        description: "Whether this is a rolling nightly build"
         required: false
         default: false
         type: boolean
 
 permissions:
   contents: write
+  packages: write
 
 jobs:
   prepare-web:
@@ -45,43 +108,121 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.meta.outputs.version }}
+      asset_version: ${{ steps.meta.outputs.asset_version }}
       tag: ${{ steps.meta.outputs.tag }}
+      release_name: ${{ steps.meta.outputs.release_name }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
+      is_nightly: ${{ steps.meta.outputs.is_nightly }}
+      build_cli: ${{ steps.meta.outputs.build_cli }}
+      build_desktop: ${{ steps.meta.outputs.build_desktop }}
+      run_tests: ${{ steps.meta.outputs.run_tests }}
+      publish_release: ${{ steps.meta.outputs.publish_release }}
+      publish_docker: ${{ steps.meta.outputs.publish_docker }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Resolve build version and tag
+      - name: Resolve build metadata
         id: meta
         shell: bash
         run: |
-          raw="${{ inputs.version }}"
-          raw="${raw#"${raw%%[![:space:]]*}"}"
-          raw="${raw%"${raw##*[![:space:]]}"}"
+          set -euo pipefail
+          trim() {
+            local s="$1"
+            s="${s#"${s%%[![:space:]]*}"}"
+            s="${s%"${s##*[![:space:]]}"}"
+            printf "%s" "$s"
+          }
 
           if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "tag" ]]; then
             tag="${GITHUB_REF_NAME}"
             version="${tag#v}"
-          elif [[ -n "$raw" ]]; then
-            version="${raw#v}"
-            tag="v${version}"
+            asset_version="${version}"
+            release_name="${tag}"
+            is_nightly="false"
+            if [[ "$version" == *-* ]]; then
+              prerelease="true"
+            else
+              prerelease="false"
+            fi
+            build_cli="true"
+            build_desktop="true"
+            run_tests="true"
+            publish_release="true"
+            publish_docker="true"
           else
-            version="0.1.0-${GITHUB_SHA::7}"
-            tag="v${version}"
+            raw_ver="$(trim "${{ inputs.version }}")"
+            raw_tag="$(trim "${{ inputs.tag }}")"
+            raw_asset_ver="$(trim "${{ inputs.asset_version }}")"
+            raw_release_name="$(trim "${{ inputs.release_name }}")"
+
+            if [[ -n "$raw_ver" ]]; then
+              version="${raw_ver#v}"
+            else
+              version="0.1.0-${GITHUB_SHA::7}"
+            fi
+
+            tag="${raw_tag:-v${version}}"
+            asset_version="${raw_asset_ver:-$version}"
+            release_name="${raw_release_name:-$tag}"
+
+            if [[ "${{ inputs.is_nightly }}" == "true" ]]; then
+              is_nightly="true"
+            else
+              is_nightly="false"
+            fi
+
+            if [[ "${{ inputs.prerelease }}" == "true" || "$is_nightly" == "true" || "$version" == *-* ]]; then
+              prerelease="true"
+            else
+              prerelease="false"
+            fi
+
+            target="$(trim "${{ inputs.target }}")"
+            target="${target:-all}"
+            if [[ "$target" == "all" || "$target" == "cli" ]]; then
+              build_cli="true"
+            else
+              build_cli="false"
+            fi
+            if [[ "$target" == "all" || "$target" == "desktop" ]]; then
+              build_desktop="true"
+            else
+              build_desktop="false"
+            fi
+
+            if [[ "${{ inputs.run_tests }}" == "false" ]]; then
+              run_tests="false"
+            else
+              run_tests="true"
+            fi
+            if [[ "${{ inputs.publish_release }}" == "false" ]]; then
+              publish_release="false"
+            else
+              publish_release="true"
+            fi
+            if [[ "${{ inputs.publish_docker }}" == "false" ]]; then
+              publish_docker="false"
+            else
+              publish_docker="true"
+            fi
           fi
 
-          prerelease="${{ inputs.prerelease }}"
-          if [[ "$prerelease" != "true" && "$version" == *-* ]]; then
-            prerelease="true"
-          fi
-          if [[ -z "$prerelease" ]]; then
-            prerelease="false"
-          fi
+          {
+            echo "version=${version}"
+            echo "asset_version=${asset_version}"
+            echo "tag=${tag}"
+            echo "release_name=${release_name}"
+            echo "prerelease=${prerelease}"
+            echo "is_nightly=${is_nightly}"
+            echo "build_cli=${build_cli}"
+            echo "build_desktop=${build_desktop}"
+            echo "run_tests=${run_tests}"
+            echo "publish_release=${publish_release}"
+            echo "publish_docker=${publish_docker}"
+          } >> "$GITHUB_OUTPUT"
 
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-          echo "prerelease=${prerelease}" >> "$GITHUB_OUTPUT"
-          echo "Resolved version=${version}, tag=${tag}, prerelease=${prerelease}"
+          echo "Resolved version=${version}, asset_version=${asset_version}, tag=${tag}, release_name=${release_name}, prerelease=${prerelease}, is_nightly=${is_nightly}"
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -107,10 +248,11 @@ jobs:
   build-cli:
     name: Build CLI (Windows / Linux / macOS)
     needs: prepare-web
-    if: ${{ inputs.target == 'all' || inputs.target == 'cli' || github.event_name == 'push' }}
+    if: ${{ needs.prepare-web.outputs.build_cli == 'true' }}
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.prepare-web.outputs.version }}
+      ASSET_VERSION: ${{ needs.prepare-web.outputs.asset_version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -128,7 +270,7 @@ jobs:
           cache: true
 
       - name: Run Go tests
-        if: ${{ github.event_name == 'push' || inputs.run_tests }}
+        if: ${{ needs.prepare-web.outputs.run_tests == 'true' }}
         run: go test -tags purego ./...
 
       - name: Cross-compile CLI binaries
@@ -163,9 +305,9 @@ jobs:
             fi
 
             if [[ "${goos}" == "windows" ]]; then
-              zip -j "dist/agyhub-${VERSION}-${goos}-${goarch}.zip" "${out_bin}"
+              zip -j "dist/agyhub-${ASSET_VERSION}-${goos}-${goarch}.zip" "${out_bin}"
             else
-              tar -C "${stage}" -czf "dist/agyhub-${VERSION}-${goos}-${goarch}.tar.gz" "agyhub${ext}"
+              tar -C "${stage}" -czf "dist/agyhub-${ASSET_VERSION}-${goos}-${goarch}.tar.gz" "agyhub${ext}"
             fi
             rm -rf "${stage}"
           done
@@ -181,10 +323,11 @@ jobs:
   build-desktop-windows:
     name: Build Desktop (Windows)
     needs: prepare-web
-    if: ${{ inputs.target == 'all' || inputs.target == 'desktop' || github.event_name == 'push' }}
+    if: ${{ needs.prepare-web.outputs.build_desktop == 'true' }}
     runs-on: windows-latest
     env:
       VERSION: ${{ needs.prepare-web.outputs.version }}
+      ASSET_VERSION: ${{ needs.prepare-web.outputs.asset_version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -202,7 +345,7 @@ jobs:
           cache: true
 
       - name: Run Go tests
-        if: ${{ github.event_name == 'push' || inputs.run_tests }}
+        if: ${{ needs.prepare-web.outputs.run_tests == 'true' }}
         shell: pwsh
         run: go test ./...
 
@@ -211,6 +354,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $version = $env:VERSION
+          $assetVersion = $env:ASSET_VERSION
           $ldflags = "-s -w -H windowsgui -X agyhub/internal/config.Version=$version"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
 
@@ -230,7 +374,7 @@ jobs:
             go version -m $outExe | Select-Object -First 3
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-            $zipPath = "dist/AgyHub-desktop-$version-windows-$arch.zip"
+            $zipPath = "dist/AgyHub-desktop-$assetVersion-windows-$arch.zip"
             Compress-Archive -Path $outExe -DestinationPath $zipPath -Force
             Remove-Item -Recurse -Force $stage
           }
@@ -246,10 +390,11 @@ jobs:
   build-desktop-linux:
     name: Build Desktop (Linux)
     needs: prepare-web
-    if: ${{ inputs.target == 'all' || inputs.target == 'desktop' || github.event_name == 'push' }}
+    if: ${{ needs.prepare-web.outputs.build_desktop == 'true' }}
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.prepare-web.outputs.version }}
+      ASSET_VERSION: ${{ needs.prepare-web.outputs.asset_version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -275,7 +420,7 @@ jobs:
             libwebkitgtk-6.0-dev
 
       - name: Run Go tests
-        if: ${{ github.event_name == 'push' || inputs.run_tests }}
+        if: ${{ needs.prepare-web.outputs.run_tests == 'true' }}
         run: go test ./...
 
       - name: Build Linux Desktop binaries
@@ -291,7 +436,7 @@ jobs:
           CGO_ENABLED=1 GOOS=linux GOARCH=amd64 \
             go build -ldflags "${LDFLAGS}" -o "${stage_amd64}/agyhub-desktop" ./cmd/agyhub-desktop
           "${stage_amd64}/agyhub-desktop" --version
-          tar -C "${stage_amd64}" -czf "dist/AgyHub-desktop-${VERSION}-linux-amd64.tar.gz" agyhub-desktop
+          tar -C "${stage_amd64}" -czf "dist/AgyHub-desktop-${ASSET_VERSION}-linux-amd64.tar.gz" agyhub-desktop
           rm -rf "${stage_amd64}"
 
           # PureGo build for linux/arm64 (cross-compiled without ARM64 C sysroot)
@@ -300,7 +445,7 @@ jobs:
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
             go build -tags purego -ldflags "${LDFLAGS}" -o "${stage_arm64}/agyhub-desktop" ./cmd/agyhub-desktop
           go version -m "${stage_arm64}/agyhub-desktop" | head -n 3
-          tar -C "${stage_arm64}" -czf "dist/AgyHub-desktop-${VERSION}-linux-arm64.tar.gz" agyhub-desktop
+          tar -C "${stage_arm64}" -czf "dist/AgyHub-desktop-${ASSET_VERSION}-linux-arm64.tar.gz" agyhub-desktop
           rm -rf "${stage_arm64}"
 
       - name: Upload Linux Desktop artifacts
@@ -314,10 +459,11 @@ jobs:
   build-desktop-macos:
     name: Build Desktop (macOS)
     needs: prepare-web
-    if: ${{ inputs.target == 'all' || inputs.target == 'desktop' || github.event_name == 'push' }}
+    if: ${{ needs.prepare-web.outputs.build_desktop == 'true' }}
     runs-on: macos-latest
     env:
       VERSION: ${{ needs.prepare-web.outputs.version }}
+      ASSET_VERSION: ${{ needs.prepare-web.outputs.asset_version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -335,7 +481,7 @@ jobs:
           cache: true
 
       - name: Run Go tests
-        if: ${{ github.event_name == 'push' || inputs.run_tests }}
+        if: ${{ needs.prepare-web.outputs.run_tests == 'true' }}
         run: go test ./...
 
       - name: Build macOS Desktop DMG installers
@@ -346,9 +492,9 @@ jobs:
 
           for arch in arm64 amd64; do
             echo "==> Building macOS Desktop (${arch})..."
-            ARCH="${arch}" SKIP_WEB_BUILD=1 bash scripts/build-desktop-mac.sh "${VERSION}"
+            ASSET_VERSION="${ASSET_VERSION}" ARCH="${arch}" SKIP_WEB_BUILD=1 bash scripts/build-desktop-mac.sh "${VERSION}"
             go version -m "bin/AgyHub.app/Contents/MacOS/AgyHub" | head -n 3
-            cp "bin/AgyHub-${VERSION}-darwin-${arch}.dmg" dist/
+            cp "bin/AgyHub-${ASSET_VERSION}-darwin-${arch}.dmg" dist/
           done
 
       - name: Upload macOS Desktop artifacts
@@ -358,6 +504,109 @@ jobs:
           path: dist/
           if-no-files-found: error
           retention-days: 7
+
+  publish-docker:
+    name: Build and Push Docker Image (GHCR)
+    needs:
+      - prepare-web
+      - build-cli
+    if: |
+      always() &&
+      needs.prepare-web.result == 'success' &&
+      needs.prepare-web.outputs.publish_docker == 'true' &&
+      (needs.build-cli.result == 'success' || needs.build-cli.result == 'skipped')
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.prepare-web.outputs.version }}
+      PRERELEASE: ${{ needs.prepare-web.outputs.prerelease }}
+      IS_NIGHTLY: ${{ needs.prepare-web.outputs.is_nightly }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Compute Docker image metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE_NAME="ghcr.io/${GITHUB_REPOSITORY,,}"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          DATE_UTC="$(date -u +%Y%m%d)"
+
+          tags=()
+          if [[ "${IS_NIGHTLY}" == "true" ]]; then
+            tags+=("${IMAGE_NAME}:nightly")
+            tags+=("${IMAGE_NAME}:nightly-${DATE_UTC}")
+            tags+=("${IMAGE_NAME}:sha-${SHORT_SHA}")
+          elif [[ "${PRERELEASE}" == "true" ]]; then
+            tags+=("${IMAGE_NAME}:${VERSION}")
+            tags+=("${IMAGE_NAME}:sha-${SHORT_SHA}")
+          else
+            tags+=("${IMAGE_NAME}:${VERSION}")
+            if [[ "${VERSION}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+              tags+=("${IMAGE_NAME}:${BASH_REMATCH[1]}.${BASH_REMATCH[2]}")
+            fi
+            tags+=("${IMAGE_NAME}:latest")
+            tags+=("${IMAGE_NAME}:sha-${SHORT_SHA}")
+          fi
+
+          {
+            echo "image=${IMAGE_NAME}"
+            echo "tags<<__AGYHUB_DOCKER_TAGS_EOF__"
+            printf "%s\n" "${tags[@]}"
+            echo "__AGYHUB_DOCKER_TAGS_EOF__"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Docker tags for ${IMAGE_NAME}:"
+          printf "  %s\n" "${tags[@]}"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch Docker image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            VERSION=${{ needs.prepare-web.outputs.version }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.prepare-web.outputs.version }}
+            org.opencontainers.image.title=AgyHub
+            org.opencontainers.image.description=Remote control plane and web gateway for Antigravity IDE
+            org.opencontainers.image.licenses=MIT
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Summarize pushed Docker tags
+        env:
+          DOCKER_IMAGE: ${{ steps.meta.outputs.image }}
+          DOCKER_TAGS: ${{ steps.meta.outputs.tags }}
+        shell: bash
+        run: |
+          {
+            echo "### Docker Images (\`${DOCKER_IMAGE}\`)"
+            echo ""
+            while IFS= read -r tag; do
+              [[ -z "$tag" ]] && continue
+              echo "- \`${tag}\`"
+            done <<< "${DOCKER_TAGS}"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   release:
     name: Package and Publish Release
@@ -415,8 +664,8 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Create or update tag (manual trigger)
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release }}
+      - name: Create or update tag
+        if: ${{ github.event_name != 'push' && needs.prepare-web.outputs.publish_release == 'true' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -425,13 +674,31 @@ jobs:
           git tag -f "${TAG}" "${GITHUB_SHA}"
           git push origin "refs/tags/${TAG}" --force
 
+      - name: Clean stale assets on rolling release
+        if: ${{ needs.prepare-web.outputs.publish_release == 'true' && needs.prepare-web.outputs.is_nightly == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release view "${TAG}" --json assets --jq '.assets[].name' | while IFS= read -r asset; do
+              [[ -z "$asset" ]] && continue
+              if [[ ! -f "release/${asset}" ]]; then
+                echo "Deleting stale asset: ${asset}"
+                gh release delete-asset "${TAG}" "${asset}" --yes
+              fi
+            done
+          fi
+
       - name: Publish GitHub Release
-        if: ${{ github.event_name == 'push' || inputs.publish_release }}
+        if: ${{ needs.prepare-web.outputs.publish_release == 'true' }}
         uses: softprops/action-gh-release@v3
         with:
           files: release/*
           tag_name: ${{ needs.prepare-web.outputs.tag }}
-          name: ${{ needs.prepare-web.outputs.tag }}
-          generate_release_notes: true
+          name: ${{ needs.prepare-web.outputs.release_name }}
+          body: ${{ inputs.release_body }}
+          generate_release_notes: ${{ inputs.release_body == '' }}
           prerelease: ${{ needs.prepare-web.outputs.prerelease == 'true' }}
           make_latest: ${{ needs.prepare-web.outputs.prerelease != 'true' }}
