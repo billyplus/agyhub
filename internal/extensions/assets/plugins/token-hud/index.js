@@ -19,6 +19,10 @@
   }
 
   function toPositiveNumber(v) {
+    if (typeof v === 'bigint') {
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? n : null;
+    }
     if (typeof v === 'number') return Number.isFinite(v) && v > 0 ? v : null;
     if (typeof v === 'string') {
       const trimmed = v.trim();
@@ -30,6 +34,10 @@
   }
 
   function toNonNegativeNumber(v) {
+    if (typeof v === 'bigint') {
+      const n = Number(v);
+      return Number.isFinite(n) && n >= 0 ? n : null;
+    }
     if (typeof v === 'number') return Number.isFinite(v) && v >= 0 ? v : null;
     if (typeof v === 'string') {
       const trimmed = v.trim();
@@ -53,10 +61,16 @@
 
   function isRawContextWindowUsageShape(obj) {
     if (!obj || typeof obj !== 'object') return false;
-    const estUsed = toPositiveNumber(obj.estimatedTokensUsed ?? obj.estimated_tokens_used);
-    const maxCtx = toPositiveNumber(obj.maxContextTokens ?? obj.max_context_tokens);
-    if (estUsed !== null && maxCtx !== null) return true;
-    return toPositiveNumber(obj.usedTokens) !== null && toPositiveNumber(obj.maxTokens) !== null;
+    if (toPositiveNumber(obj.estimatedTokensUsed ?? obj.estimated_tokens_used) !== null) {
+      return true;
+    }
+    if (toPositiveNumber(obj.usedTokens) !== null) {
+      return (
+        toPositiveNumber(obj.maxTokens ?? obj.maxContextTokens ?? obj.max_context_tokens) !== null ||
+        Array.isArray(obj.tokenGroups ?? obj.token_groups)
+      );
+    }
+    return false;
   }
 
   function isChatMessagesTokenGroup(group) {
@@ -65,6 +79,81 @@
       typeof group === 'object' &&
       (group.type === 7 || group.type === 'CHAT_MESSAGES' || group.type === 'TOKEN_TYPE_CHAT_MESSAGES')
     );
+  }
+
+  function extractModelHint(state, selectedModel) {
+    const pick = (m) => {
+      if (!m) return null;
+      if (typeof m === 'string') return m.trim() || null;
+      if (typeof m === 'object') {
+        const val = m.modelName || m.label || m.modelId || m.model;
+        if (typeof val === 'string' && val.trim()) return val.trim();
+        if (typeof val === 'number' && val > 0) return String(val);
+      }
+      return null;
+    };
+    const fromSelected = pick(selectedModel);
+    if (fromSelected) return fromSelected;
+
+    const gens = state && state.trajectorySlice && state.trajectorySlice.generatorMetadatasInSlice;
+    if (Array.isArray(gens) && gens.length > 0) {
+      for (let i = gens.length - 1; i >= 0; i--) {
+        const g = gens[i];
+        if (!g || typeof g !== 'object') continue;
+        const pc = g.plannerConfig;
+        if (pc && typeof pc === 'object') {
+          const hint = pc.modelName || pc.planModel || pc.requestedModel;
+          if (typeof hint === 'string' && hint.trim()) return hint.trim();
+          if (typeof hint === 'number' && hint > 0) return String(hint);
+        }
+        const chatModel = g.metadata && g.metadata.case === 'chatModel' && g.metadata.value && g.metadata.value.model;
+        if (typeof chatModel === 'string' && chatModel.trim()) return chatModel.trim();
+        if (typeof chatModel === 'number' && chatModel > 0) return String(chatModel);
+      }
+    }
+    return null;
+  }
+
+  function inferModelMaxTokens(modelHint, reduxStore) {
+    if (reduxStore && typeof reduxStore.getState === 'function' && modelHint) {
+      try {
+        const st = reduxStore.getState();
+        if (st && typeof st === 'object') {
+          const hintLower = String(modelHint).toLowerCase();
+          const arraysToScan = [];
+          for (const key of Object.keys(st)) {
+            const slice = st[key];
+            if (!slice || typeof slice !== 'object') continue;
+            for (const subKey of ['visibleModelConfigs', 'clientModelConfigs', 'customModels', 'models']) {
+              if (Array.isArray(slice[subKey])) arraysToScan.push(slice[subKey]);
+            }
+            if (Array.isArray(slice)) arraysToScan.push(slice);
+          }
+          for (const arr of arraysToScan) {
+            for (const cfg of arr) {
+              if (!cfg || typeof cfg !== 'object') continue;
+              const candidates = [cfg.modelName, cfg.label, cfg.modelId, cfg.model];
+              const matched = candidates.some((c) => c !== undefined && c !== null && String(c).toLowerCase() === hintLower);
+              if (matched) {
+                const max = toPositiveNumber(cfg.maxContextTokens ?? cfg.maxTokens);
+                if (max !== null) return max;
+              }
+            }
+          }
+        }
+      } catch {
+        // Ignore Redux store inspection differences.
+      }
+    }
+
+    if (!modelHint || typeof modelHint !== 'string') return null;
+    const h = modelHint.toLowerCase();
+    if (/gemini/.test(h)) return 1000000;
+    if (/claude/.test(h)) return 200000;
+    if (/\b(gpt-5|o1|o3|o4)\b/.test(h)) return 200000;
+    if (/gpt-4/.test(h)) return 128000;
+    if (/deepseek|qwen/.test(h)) return 128000;
+    return null;
   }
 
   function detectCompactedFromState(state, cwu) {
@@ -92,14 +181,16 @@
       toPositiveNumber(cwu.estimatedTokensUsed) ??
       toPositiveNumber(cwu.estimated_tokens_used) ??
       toPositiveNumber(cwu.usedTokens);
+    if (usedTokens === null) return null;
+
     const maxTokens =
       toPositiveNumber(cwu.maxContextTokens) ??
       toPositiveNumber(cwu.max_context_tokens) ??
-      toPositiveNumber(cwu.maxTokens);
-    if (usedTokens === null || maxTokens === null) return null;
+      toPositiveNumber(cwu.maxTokens) ??
+      toPositiveNumber(opts.fallbackMaxTokens);
 
-    const usedFraction = Math.max(0, Math.min(1, usedTokens / maxTokens));
-    const percent = Math.round(usedFraction * 100);
+    const usedFraction = maxTokens !== null ? Math.max(0, Math.min(1, usedTokens / maxTokens)) : null;
+    const percent = usedFraction !== null ? Math.round(usedFraction * 100) : null;
 
     let instructionTokens = null;
     let conversationTokens = null;
@@ -126,12 +217,16 @@
       }
     }
 
-    const freeTokens = toNonNegativeNumber(cwu.freeTokens) ?? Math.max(0, maxTokens - usedTokens);
+    const freeTokens =
+      maxTokens !== null
+        ? toNonNegativeNumber(cwu.freeTokens) ?? Math.max(0, maxTokens - usedTokens)
+        : null;
     const compacted = Boolean(
       opts.compacted || cwu.compactedSinceLastCall || detectCompactedFromState(opts.state, cwu)
     );
 
     return {
+      mode: 'context',
       percent,
       usedFraction,
       usedTokens,
@@ -144,12 +239,230 @@
     };
   }
 
+  function normalizeCostSummary(costSummary) {
+    if (!costSummary || typeof costSummary !== 'object') return null;
+    const totalRoot = costSummary.total;
+    const total =
+      (totalRoot && (totalRoot.cumulativeTotal || totalRoot.cumulative_total || totalRoot.turn)) ||
+      null;
+    if (!total || typeof total !== 'object') return null;
+
+    const inputTokens = toNonNegativeNumber(total.input && total.input.tokens) ?? 0;
+    const cacheReadTokens =
+      toNonNegativeNumber((total.cacheRead && total.cacheRead.tokens) ?? (total.cache_read && total.cache_read.tokens)) ?? 0;
+    const rawOutput = toNonNegativeNumber(total.output && total.output.tokens) ?? 0;
+    const thinkingTokens = toNonNegativeNumber(total.thinking && total.thinking.tokens) ?? 0;
+    const responseTokens = toNonNegativeNumber(total.response && total.response.tokens) ?? 0;
+    const outputTokens = rawOutput > 0 ? rawOutput : thinkingTokens + responseTokens;
+    const generationCount = toNonNegativeNumber(total.generationCount ?? total.generation_count);
+    const estimatedCostUsd = toNonNegativeNumber(total.estimatedCostUsd ?? total.estimated_cost_usd);
+
+    const totalTokens = inputTokens + cacheReadTokens + outputTokens;
+    if (totalTokens <= 0) return null;
+
+    return {
+      mode: 'cost-summary',
+      percent: null,
+      usedFraction: null,
+      usedTokens: totalTokens,
+      maxTokens: null,
+      inputTokens,
+      cacheReadTokens,
+      outputTokens,
+      thinkingTokens,
+      generationCount,
+      estimatedCostUsd,
+      compacted: false,
+      source: 'cost-summary',
+    };
+  }
+
+  const CJK_RE = /[\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]/g;
+  const SKIP_TEXT_KEYS = new Set([
+    'id', 'uuid', 'cascadeId', 'trajectoryId', 'executionId', 'subscriberId',
+    'uri', 'sourceUri', 'absoluteUri', 'checksum', 'contentChecksum', 'signature',
+    'deltaSignature', 'typeName', '$typeName',
+  ]);
+
+  function estimateTextTokens(text) {
+    if (!text || typeof text !== 'string') return 0;
+    const trimmed = text.trim();
+    if (!trimmed) return 0;
+    const cjkMatches = trimmed.match(CJK_RE);
+    const cjkCount = cjkMatches ? cjkMatches.length : 0;
+    const nonCjkCount = Math.max(0, trimmed.length - cjkCount);
+    return Math.max(1, Math.ceil(cjkCount / 1.5 + nonCjkCount / 4));
+  }
+
+  function collectStringsFromObject(obj, depth, budget, out) {
+    if (!obj || depth > 5 || budget.chars >= budget.maxChars) return;
+    if (typeof obj === 'string') {
+      if (obj.length > 0) {
+        const take = obj.slice(0, budget.maxChars - budget.chars);
+        budget.chars += take.length;
+        out.push(take);
+      }
+      return;
+    }
+    if (typeof obj !== 'object') return;
+    if (ArrayBuffer.isView(obj) || obj instanceof ArrayBuffer) return;
+    if (Array.isArray(obj)) {
+      for (const item of obj) {
+        if (budget.chars >= budget.maxChars) break;
+        collectStringsFromObject(item, depth + 1, budget, out);
+      }
+      return;
+    }
+    try {
+      for (const key of Object.keys(obj)) {
+        if (budget.chars >= budget.maxChars) break;
+        if (SKIP_TEXT_KEYS.has(key)) continue;
+        collectStringsFromObject(obj[key], depth + 1, budget, out);
+      }
+    } catch {
+      // Ignore non-enumerable or proxy traps.
+    }
+  }
+
+  function estimateStepTokens(step) {
+    if (!step || typeof step !== 'object') return 0;
+    const parts = [];
+    const budget = { chars: 0, maxChars: 40000 };
+    collectStringsFromObject(step.step && step.step.value ? step.step.value : step, 0, budget, parts);
+    return parts.length > 0 ? estimateTextTokens(parts.join('\n')) : 0;
+  }
+
+  function estimateUsageFromSteps(state, fallbackMaxTokens) {
+    const steps = state && state.trajectorySlice && state.trajectorySlice.stepsInSlice;
+    if (!Array.isArray(steps) || steps.length === 0) return null;
+
+    let startIdx = 0;
+    let compacted = false;
+    for (let i = steps.length - 1; i >= 0; i--) {
+      const s = steps[i];
+      if (!s || typeof s !== 'object') continue;
+      const isCheckpoint = s.type === 23 || s.type === 'CHECKPOINT' || s.type === 'CORTEX_STEP_TYPE_CHECKPOINT';
+      const isDone = s.status === 3 || s.status === 'DONE' || s.status === 'CORTEX_STEP_STATUS_DONE';
+      const isIntentOnly = Boolean(s.step && s.step.case === 'checkpoint' && s.step.value && s.step.value.intentOnly);
+      if (isCheckpoint && isDone && !isIntentOnly) {
+        startIdx = i;
+        compacted = true;
+        break;
+      }
+    }
+
+    let userTokens = 0;
+    let modelToolTokens = 0;
+    for (let i = startIdx; i < steps.length; i++) {
+      const s = steps[i];
+      if (!s || typeof s !== 'object') continue;
+      if (s.type === 90 || (s.step && s.step.case === 'ephemeralMessage')) continue;
+      const toks = estimateStepTokens(s);
+      if (toks <= 0) continue;
+      const isUser = s.type === 14 || (s.step && s.step.case === 'userInput');
+      if (isUser) {
+        userTokens += toks;
+      } else {
+        modelToolTokens += toks;
+      }
+    }
+
+    const usedTokens = userTokens + modelToolTokens;
+    if (usedTokens <= 0) return null;
+
+    const maxTokens = toPositiveNumber(fallbackMaxTokens);
+    const usedFraction = maxTokens !== null ? Math.max(0, Math.min(1, usedTokens / maxTokens)) : null;
+    const percent = usedFraction !== null ? Math.round(usedFraction * 100) : null;
+    const freeTokens = maxTokens !== null ? Math.max(0, maxTokens - usedTokens) : null;
+
+    return {
+      mode: 'estimated',
+      percent,
+      usedFraction,
+      usedTokens,
+      maxTokens,
+      instructionTokens: modelToolTokens,
+      conversationTokens: userTokens,
+      freeTokens,
+      compacted,
+      source: 'steps-est',
+    };
+  }
+
+  function estimateUsageFromDOM(convEl, fallbackMaxTokens) {
+    if (!convEl || typeof convEl.querySelectorAll !== 'function') return null;
+    const selector = '[data-testid="user-message"], [data-testid="user-message-bubble"], [data-testid="agent-message-bubble"], [data-testid="turn-cards-container"]';
+    const matched = Array.from(convEl.querySelectorAll(selector));
+    const matchedSet = new Set(matched);
+    const topNodes = matched.filter((node) => {
+      let cur = node.parentNode;
+      while (cur && cur !== convEl) {
+        if (matchedSet.has(cur)) return false;
+        cur = cur.parentNode;
+      }
+      return true;
+    });
+
+    let userTokens = 0;
+    let modelToolTokens = 0;
+    if (topNodes.length > 0) {
+      for (const node of topNodes) {
+        const toks = estimateTextTokens(node.textContent || '');
+        if (toks <= 0) continue;
+        const tid = (node.getAttribute && node.getAttribute('data-testid')) || '';
+        if (tid.startsWith('user-message')) {
+          userTokens += toks;
+        } else {
+          modelToolTokens += toks;
+        }
+      }
+    } else {
+      const rawText = (convEl.textContent || '').trim();
+      if (rawText.length > 20) {
+        modelToolTokens = estimateTextTokens(rawText);
+      }
+    }
+
+    const usedTokens = userTokens + modelToolTokens;
+    if (usedTokens <= 0) return null;
+
+    const maxTokens = toPositiveNumber(fallbackMaxTokens);
+    const usedFraction = maxTokens !== null ? Math.max(0, Math.min(1, usedTokens / maxTokens)) : null;
+    const percent = usedFraction !== null ? Math.round(usedFraction * 100) : null;
+    const freeTokens = maxTokens !== null ? Math.max(0, maxTokens - usedTokens) : null;
+
+    return {
+      mode: 'estimated',
+      percent,
+      usedFraction,
+      usedTokens,
+      maxTokens,
+      instructionTokens: modelToolTokens,
+      conversationTokens: userTokens,
+      freeTokens,
+      compacted: false,
+      source: 'dom-est',
+    };
+  }
+
   function getReactFiber(el) {
     if (!el) return null;
     try {
       const keys = Object.keys(el);
-      const fiberKey = keys.find((k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
-      return fiberKey ? el[fiberKey] : null;
+      const fiberKey = keys.find(
+        (k) =>
+          k.startsWith('__reactFiber$') ||
+          k.startsWith('__reactInternalInstance$') ||
+          k.startsWith('__reactContainer$')
+      );
+      if (!fiberKey) return null;
+      const node = el[fiberKey];
+      if (!node || typeof node !== 'object') return null;
+      // React 18 createRoot attaches a FiberRootNode whose root Fiber is `.current`.
+      if (!node.return && !node.memoizedProps && node.current && typeof node.current === 'object') {
+        return node.current;
+      }
+      return node;
     } catch {
       return null;
     }
@@ -161,6 +474,21 @@
       typeof val === 'object' &&
       typeof val.peek === 'function' &&
       typeof val.getAgentStates === 'function'
+    );
+  }
+
+  function isCascadeContextValue(val) {
+    const provider = val && val.cascadeContext && val.cascadeContext.state && val.cascadeContext.state.agentStateProvider;
+    return Boolean(provider && typeof provider.getState === 'function');
+  }
+
+  function isReduxStore(val) {
+    return Boolean(
+      val &&
+      typeof val === 'object' &&
+      typeof val.getState === 'function' &&
+      typeof val.dispatch === 'function' &&
+      typeof val.subscribe === 'function'
     );
   }
 
@@ -214,9 +542,33 @@
   }
 
   function extractUsageFromFiberHookValue(raw, cascadeId) {
-    const candidates = Array.isArray(raw) ? [raw, raw[0]] : [raw];
+    const candidates = [
+      raw,
+      Array.isArray(raw) ? raw[0] : null,
+      raw && typeof raw === 'object' ? raw.value : null,
+      raw && typeof raw === 'object' ? raw.current : null,
+      raw && typeof raw === 'object' && raw.cascadeContext && raw.cascadeContext.state
+        ? raw.cascadeContext.state.agentStateProvider
+        : null,
+    ];
     for (const item of candidates) {
       if (!item || typeof item !== 'object') continue;
+      if (isTrajectoriesContextValue(item)) {
+        const direct = resolveProviderFromTrajectoriesContext(item, cascadeId);
+        if (direct) return direct;
+      }
+      if (isCascadeContextValue(item)) {
+        const ccState = item.cascadeContext.state;
+        const p = ccState.agentStateProvider;
+        try {
+          const st = p.getState();
+          if (st && typeof st === 'object' && (!cascadeId || !st.conversationId || st.conversationId === cascadeId)) {
+            return { provider: p, state: st, selectedModel: ccState.selectedModel, source: 'cascade-ctx' };
+          }
+        } catch {
+          // Ignore incompatible provider.
+        }
+      }
       if (typeof item.getState === 'function' && typeof item.onDidChange === 'function') {
         try {
           const st = item.getState();
@@ -236,7 +588,7 @@
         const st = item._providerState;
         if (
           (!cascadeId || !st.conversationId || st.conversationId === cascadeId) &&
-          isRawContextWindowUsageShape(st.contextWindowUsage)
+          (st.conversationId === cascadeId || isRawContextWindowUsageShape(st.contextWindowUsage))
         ) {
           return { provider: null, state: st, source: 'fiber-state' };
         }
@@ -245,25 +597,16 @@
     return null;
   }
 
-  function findTrajectoriesContextInTree(rootEl) {
-    const startFiber = getReactFiber(rootEl);
-    if (!startFiber) return null;
-    try {
-      const queue = [startFiber];
-      let visited = 0;
-      while (queue.length > 0 && visited < 400) {
-        const fiber = queue.shift();
-        if (!fiber) continue;
-        visited++;
-        const val = fiber.memoizedProps && fiber.memoizedProps.value;
-        if (isTrajectoriesContextValue(val)) return val;
-        if (fiber.child) queue.push(fiber.child);
-        if (fiber.sibling) queue.push(fiber.sibling);
-      }
-    } catch {
-      // Ignore React Fiber traversal errors.
+  function getFiberContextCandidate(fiber) {
+    if (!fiber || typeof fiber !== 'object') return [];
+    const list = [];
+    if (fiber.memoizedProps && fiber.memoizedProps.value !== undefined) {
+      list.push(fiber.memoizedProps.value);
     }
-    return null;
+    if (fiber.type && typeof fiber.type === 'object' && fiber.type._context && fiber.type._context._currentValue !== undefined) {
+      list.push(fiber.type._context._currentValue);
+    }
+    return list;
   }
 
   function resolveProviderFromTrajectoriesContext(ctxVal, cascadeId) {
@@ -284,28 +627,110 @@
     return null;
   }
 
+  function findProviderInSubtree(startFiber, cascadeId, maxNodes, stopAtRoot) {
+    if (!startFiber) return { hit: null, reduxStore: null };
+    let reduxStore = null;
+    try {
+      const queue = [startFiber];
+      let visited = 0;
+      while (queue.length > 0 && visited < maxNodes) {
+        const fiber = queue.shift();
+        if (!fiber) continue;
+        visited++;
+        for (const val of getFiberContextCandidate(fiber)) {
+          if (!reduxStore && isReduxStore(val)) reduxStore = val;
+          if (isCascadeContextValue(val)) {
+            const ccState = val.cascadeContext.state;
+            const st = ccState.agentStateProvider.getState();
+            if (st && typeof st === 'object' && (!cascadeId || !st.conversationId || st.conversationId === cascadeId)) {
+              return {
+                hit: {
+                  provider: ccState.agentStateProvider,
+                  state: st,
+                  selectedModel: ccState.selectedModel,
+                  source: 'cascade-ctx-tree',
+                },
+                reduxStore,
+              };
+            }
+          }
+          if (isTrajectoriesContextValue(val)) {
+            const direct = resolveProviderFromTrajectoriesContext(val, cascadeId);
+            if (direct) return { hit: direct, reduxStore };
+          }
+        }
+        let hook = fiber.memoizedState;
+        for (let h = 0; hook && h < 48; h++, hook = hook.next) {
+          const hit = extractUsageFromFiberHookValue(hook.memoizedState, cascadeId);
+          if (hit && hit.provider) return { hit, reduxStore };
+        }
+        if (fiber.child) queue.push(fiber.child);
+        if (fiber !== startFiber || !stopAtRoot) {
+          if (fiber.sibling) queue.push(fiber.sibling);
+        }
+      }
+    } catch {
+      // Ignore React Fiber traversal errors.
+    }
+    return { hit: null, reduxStore };
+  }
+
   function findAgentStateProviderFromFiber(startEl, cascadeId) {
     if (!startEl || !cascadeId) return null;
     let fallbackHit = null;
-    let sawTrajectoriesCtx = false;
+    let reduxStore = null;
+    let selectedModel = null;
+    let maxDepth = 0;
     try {
       let fiber = getReactFiber(startEl);
-      for (let depth = 0; fiber && depth < 160; depth++, fiber = fiber.return) {
-        const propVal = fiber.memoizedProps && fiber.memoizedProps.value;
-        if (isTrajectoriesContextValue(propVal)) {
-          sawTrajectoriesCtx = true;
-          const direct = resolveProviderFromTrajectoriesContext(propVal, cascadeId);
-          if (direct) return direct;
+      for (let depth = 0; fiber && depth < 1200; depth++, fiber = fiber.return) {
+        maxDepth = depth;
+        for (const propVal of getFiberContextCandidate(fiber)) {
+          if (!reduxStore && isReduxStore(propVal)) {
+            reduxStore = propVal;
+          }
+          if (isCascadeContextValue(propVal)) {
+            const ccState = propVal.cascadeContext.state;
+            const p = ccState.agentStateProvider;
+            selectedModel = selectedModel || ccState.selectedModel || null;
+            try {
+              const st = p.getState();
+              if (st && typeof st === 'object' && (!st.conversationId || st.conversationId === cascadeId)) {
+                return {
+                  provider: p,
+                  state: st,
+                  selectedModel,
+                  reduxStore,
+                  fiberDepth: depth,
+                  source: 'cascade-ctx',
+                };
+              }
+            } catch {
+              // Ignore provider error.
+            }
+          }
+          if (isTrajectoriesContextValue(propVal)) {
+            const direct = resolveProviderFromTrajectoriesContext(propVal, cascadeId);
+            if (direct) {
+              return { ...direct, selectedModel, reduxStore, fiberDepth: depth };
+            }
+          }
         }
         let hook = fiber.memoizedState;
-        for (let h = 0; hook && h < 32; h++, hook = hook.next) {
+        for (let h = 0; hook && h < 64; h++, hook = hook.next) {
           const hit = extractUsageFromFiberHookValue(hook.memoizedState, cascadeId);
           if (hit) {
-            if (hit.state && isRawContextWindowUsageShape(hit.state.contextWindowUsage)) {
-              return hit;
+            selectedModel = selectedModel || hit.selectedModel || null;
+            if (
+              hit.state &&
+              (isRawContextWindowUsageShape(hit.state.contextWindowUsage) ||
+                hit.state.costSummary ||
+                (hit.state.trajectorySlice && Array.isArray(hit.state.trajectorySlice.stepsInSlice)))
+            ) {
+              return { ...hit, selectedModel, reduxStore, fiberDepth: depth };
             }
             if (!fallbackHit && hit.provider) {
-              fallbackHit = hit;
+              fallbackHit = { ...hit, selectedModel, reduxStore, fiberDepth: depth };
             }
           }
         }
@@ -313,13 +738,27 @@
     } catch {
       // Ignore React internals differences.
     }
-    if (!sawTrajectoriesCtx) {
-      const rootEl = document.getElementById('root') || document.body;
-      const treeCtx = findTrajectoriesContextInTree(rootEl);
-      const direct = resolveProviderFromTrajectoriesContext(treeCtx, cascadeId);
-      if (direct) return direct;
+
+    const startFiber = getReactFiber(startEl);
+    if (startFiber && startFiber.child) {
+      const sub = findProviderInSubtree(startFiber.child, cascadeId, 300, false);
+      if (sub.reduxStore && !reduxStore) reduxStore = sub.reduxStore;
+      if (sub.hit) {
+        return { ...sub.hit, selectedModel: selectedModel || sub.hit.selectedModel || null, reduxStore, fiberDepth: maxDepth };
+      }
     }
-    return fallbackHit;
+
+    const rootEl = document.getElementById('root') || document.body;
+    const rootFiber = getReactFiber(rootEl);
+    if (rootFiber) {
+      const tree = findProviderInSubtree(rootFiber, cascadeId, 1500, true);
+      if (tree.reduxStore && !reduxStore) reduxStore = tree.reduxStore;
+      if (tree.hit) {
+        return { ...tree.hit, selectedModel: selectedModel || tree.hit.selectedModel || null, reduxStore, fiberDepth: maxDepth };
+      }
+    }
+
+    return fallbackHit ? { ...fallbackHit, reduxStore } : (reduxStore ? { provider: null, state: null, selectedModel, reduxStore, fiberDepth: maxDepth, source: 'none' } : null);
   }
 
   // Shape-based read from ancestor React Fiber of [data-testid="context-usage-indicator"].
@@ -394,15 +833,21 @@
 
     const fiberData = readFiberSummary(el);
     if (fiberData) {
+      const frac = typeof fiberData.usedFraction === 'number'
+        ? Math.max(0, Math.min(1, fiberData.usedFraction))
+        : Math.max(0, Math.min(1, percent / 100));
       return {
-        percent: Math.round(Math.max(0, Math.min(1, fiberData.usedFraction)) * 100),
-        usedFraction: Math.max(0, Math.min(1, fiberData.usedFraction)),
+        mode: 'context',
+        percent: Math.round(frac * 100),
+        usedFraction: frac,
         usedTokens: fiberData.usedTokens,
         maxTokens: fiberData.maxTokens,
         instructionTokens: typeof fiberData.instructionTokens === 'number' ? fiberData.instructionTokens : null,
         conversationTokens: typeof fiberData.conversationTokens === 'number' ? fiberData.conversationTokens : null,
-        freeTokens: typeof fiberData.freeTokens === 'number' ? fiberData.freeTokens : Math.max(0, fiberData.maxTokens - fiberData.usedTokens),
-        compacted: Boolean(fiberData.compactedSinceLastCall || compacted),
+        freeTokens: typeof fiberData.freeTokens === 'number'
+          ? fiberData.freeTokens
+          : (fiberData.maxTokens !== null ? Math.max(0, fiberData.maxTokens - fiberData.usedTokens) : null),
+        compacted: Boolean(fiberData.compactedSinceLastCall || fiberData.compacted || compacted),
         source: 'live',
       };
     }
@@ -421,6 +866,7 @@
     }
 
     return {
+      mode: 'context',
       percent,
       usedFraction: Math.max(0, Math.min(1, percent / 100)),
       usedTokens,
@@ -662,6 +1108,20 @@
       color: #f59e0b;
       font-weight: 600;
     }
+    .source-tag {
+      font-size: 10px;
+      padding: 1px 5px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.16);
+      color: #38bdf8;
+      font-weight: 600;
+    }
+    .diag-row {
+      font-size: 10.5px;
+      color: var(--hud-muted);
+      line-height: 1.3;
+      word-break: break-word;
+    }
     .progress-mini {
       height: 4px;
       width: 100%;
@@ -796,6 +1256,7 @@
             <div class="metrics-top">
               <span class="pct">--%</span>
               <span class="tok-text">等待会话</span>
+              <span class="source-tag" hidden></span>
               <span class="compacted-tag" hidden>已压缩</span>
             </div>
             <div class="progress-mini"><div class="progress-mini-fill" style="width:0%"></div></div>
@@ -808,12 +1269,13 @@
           <div class="seg-conv" style="width:0%"></div>
         </div>
         <div class="kv-grid">
-          <span class="kv-label">上下文已用</span><span class="kv-val" data-field="used">—</span>
-          <span class="kv-label">上下文上限</span><span class="kv-val" data-field="max">—</span>
-          <span class="kv-label"><span class="dot dot-inst"></span>系统/指令</span><span class="kv-val" data-field="inst">—</span>
-          <span class="kv-label"><span class="dot dot-conv"></span>对话消息</span><span class="kv-val" data-field="conv">—</span>
-          <span class="kv-label">剩余可用</span><span class="kv-val" data-field="free">—</span>
+          <span class="kv-label"><span class="kv-label-text" data-label="used">上下文已用</span></span><span class="kv-val" data-field="used">—</span>
+          <span class="kv-label"><span class="kv-label-text" data-label="max">上下文上限</span></span><span class="kv-val" data-field="max">—</span>
+          <span class="kv-label"><span class="dot dot-inst"></span><span class="kv-label-text" data-label="inst">系统/指令</span></span><span class="kv-val" data-field="inst">—</span>
+          <span class="kv-label"><span class="dot dot-conv"></span><span class="kv-label-text" data-label="conv">对话消息</span></span><span class="kv-val" data-field="conv">—</span>
+          <span class="kv-label"><span class="kv-label-text" data-label="free">剩余可用</span></span><span class="kv-val" data-field="free">—</span>
         </div>
+        <div class="diag-row" data-field="diag">状态: 等待会话</div>
         <div class="theme-row" hidden>
           <label for="agyhub-quick-theme">主题</label>
           <select id="agyhub-quick-theme" class="theme-select"></select>
@@ -852,6 +1314,7 @@
       const ringFill = root.querySelector('.ring-fill');
       const pctEl = root.querySelector('.pct');
       const tokEl = root.querySelector('.tok-text');
+      const sourceTag = root.querySelector('.source-tag');
       const compactedTag = root.querySelector('.compacted-tag');
       const miniFill = root.querySelector('.progress-mini-fill');
       const detailsEl = root.querySelector('.details');
@@ -861,6 +1324,14 @@
       const liveEl = root.querySelector('.sr-only');
       const themeRow = root.querySelector('.theme-row');
       const themeSelect = root.querySelector('.theme-select');
+      const diagEl = root.querySelector('[data-field="diag"]');
+      const labels = {
+        used: root.querySelector('[data-label="used"]'),
+        max: root.querySelector('[data-label="max"]'),
+        inst: root.querySelector('[data-label="inst"]'),
+        conv: root.querySelector('[data-label="conv"]'),
+        free: root.querySelector('[data-label="free"]'),
+      };
       const fields = {
         used: root.querySelector('[data-field="used"]'),
         max: root.querySelector('[data-field="max"]'),
@@ -991,6 +1462,30 @@
       let subscribedProvider = null;
       let subscribedCascadeId = null;
       let providerSub = null;
+      let latestReduxStore = null;
+      let latestSelectedModel = null;
+      let latestDiagText = '状态: 等待打开会话';
+      let lastDiagSnapshot = {
+        cascadeId: null,
+        providerFound: false,
+        providerSource: null,
+        fiberDepth: null,
+        hasContextWindowUsage: false,
+        hasCostSummary: false,
+        stepsCount: 0,
+        modelHint: null,
+        inferredMaxTokens: null,
+        resolvedMode: null,
+        resolvedSource: null,
+        diagText: latestDiagText,
+      };
+
+      const debugFn = () => ({ ...lastDiagSnapshot });
+      try {
+        window.__AGYHUB_TOKEN_HUD_DEBUG__ = debugFn;
+      } catch {
+        // Ignore non-writable window errors.
+      }
 
       summaryBtn.addEventListener('click', () => {
         expanded = !expanded;
@@ -1049,46 +1544,150 @@
         themeSelect.value = tm.getPreset();
       }
 
-      function renderUsage(u) {
+      function setLabels(map) {
+        for (const [k, text] of Object.entries(map)) {
+          if (labels[k]) labels[k].textContent = text;
+        }
+      }
+
+      function describeUsageSource(u) {
+        if (!u) return latestDiagText;
+        if (u.mode === 'cost-summary') return '来源: 累计用量 (无上下文窗口字段)';
+        if (u.mode === 'estimated') return u.source === 'dom-est' ? '来源: 页面内容估算' : '来源: 会话步骤估算';
+        if (u.source === 'fetch') return '来源: 网络响应';
+        if (u.source === 'dom' || u.source === 'live') return '来源: 原生指示器';
+        return '来源: 实时上下文';
+      }
+
+      function renderUsage(u, diagText) {
         const isLG = hud.classList.contains('liquid-glass');
+        if (diagText) latestDiagText = diagText;
+
         if (!u) {
           hud.setAttribute('data-level', 'idle');
           hud.style.setProperty('--level-color', isLG ? '#8B91A0' : '#94a3b8');
           pctEl.textContent = 'Ctx';
           tokEl.textContent = '等待会话';
+          if (sourceTag) {
+            sourceTag.hidden = true;
+            sourceTag.textContent = '';
+          }
           compactedTag.hidden = true;
           ringFill.setAttribute('stroke-dashoffset', RING_CIRC.toFixed(2));
           miniFill.style.width = '0%';
           stackedEl.hidden = true;
+          setLabels({
+            used: '上下文已用',
+            max: '上下文上限',
+            inst: '系统/指令',
+            conv: '对话消息',
+            free: '剩余可用',
+          });
           Object.values(fields).forEach((el) => { if (el) el.textContent = '—'; });
+          if (diagEl) diagEl.textContent = latestDiagText;
           return;
         }
 
-        const pct = Math.max(0, Math.min(100, Math.round(u.percent)));
-        const level = pct >= warnThreshold ? 'danger' : pct >= Math.max(50, warnThreshold - 15) ? 'warn' : 'ok';
+        if (u.mode === 'cost-summary') {
+          const okColor = isLG ? '#30D158' : '#34d399';
+          hud.setAttribute('data-level', 'ok');
+          hud.style.setProperty('--level-color', okColor);
+          pctEl.textContent = 'Tok';
+          tokEl.textContent = `总计 ${formatTokens(u.usedTokens)}`;
+          if (sourceTag) {
+            sourceTag.hidden = false;
+            sourceTag.textContent = '累计';
+          }
+          compactedTag.hidden = true;
+          ringFill.setAttribute('stroke-dashoffset', (RING_CIRC * 0.25).toFixed(2));
+          miniFill.style.width = '100%';
+
+          setLabels({
+            used: '累计输入',
+            max: '缓存命中',
+            inst: '累计输出',
+            conv: '调用次数',
+            free: u.estimatedCostUsd !== null ? '预估费用' : '总计 Token',
+          });
+
+          fields.used.textContent = `${formatTokens(u.inputTokens)} (${u.inputTokens.toLocaleString()})`;
+          fields.max.textContent = `${formatTokens(u.cacheReadTokens)} (${u.cacheReadTokens.toLocaleString()})`;
+          fields.inst.textContent = formatTokens(u.outputTokens);
+          fields.conv.textContent = u.generationCount !== null ? `${u.generationCount} 次` : '—';
+          fields.free.textContent = u.estimatedCostUsd !== null
+            ? `$${u.estimatedCostUsd.toFixed(4)}`
+            : formatTokens(u.usedTokens);
+
+          if (u.usedTokens > 0) {
+            stackedEl.hidden = false;
+            segInst.style.width = `${Math.min(100, (u.inputTokens / u.usedTokens) * 100).toFixed(1)}%`;
+            segConv.style.width = `${Math.min(100, (u.cacheReadTokens / u.usedTokens) * 100).toFixed(1)}%`;
+          } else {
+            stackedEl.hidden = true;
+          }
+          if (diagEl) diagEl.textContent = describeUsageSource(u);
+          return;
+        }
+
+        const isEstimated = u.mode === 'estimated';
+        const hasPct = typeof u.percent === 'number' && Number.isFinite(u.percent);
+        const pct = hasPct ? Math.max(0, Math.min(100, Math.round(u.percent))) : null;
+        const level = pct === null
+          ? 'ok'
+          : pct >= warnThreshold
+            ? 'danger'
+            : pct >= Math.max(50, warnThreshold - 15)
+              ? 'warn'
+              : 'ok';
         const color = isLG
           ? (level === 'danger' ? '#FFB4AA' : level === 'warn' ? '#FFD60A' : '#30D158')
           : (level === 'danger' ? '#f87171' : level === 'warn' ? '#fbbf24' : '#34d399');
         hud.setAttribute('data-level', level);
         hud.style.setProperty('--level-color', color);
 
-        pctEl.textContent = `${pct}%`;
+        const prefix = isEstimated ? '~' : '';
+        pctEl.textContent = pct !== null ? `${prefix}${pct}%` : 'Tok';
         if (u.usedTokens !== null && u.maxTokens !== null) {
-          tokEl.textContent = `${formatTokens(u.usedTokens)} / ${formatTokens(u.maxTokens)}`;
+          tokEl.textContent = `${prefix}${formatTokens(u.usedTokens)} / ${formatTokens(u.maxTokens)}`;
+        } else if (u.usedTokens !== null) {
+          tokEl.textContent = `${prefix}${formatTokens(u.usedTokens)} 已用`;
         } else {
           tokEl.textContent = '上下文占用';
         }
+
+        if (sourceTag) {
+          if (isEstimated) {
+            sourceTag.hidden = false;
+            sourceTag.textContent = '估算';
+          } else {
+            sourceTag.hidden = true;
+            sourceTag.textContent = '';
+          }
+        }
         compactedTag.hidden = !u.compacted;
 
-        const offset = RING_CIRC * (1 - pct / 100);
+        const barPct = pct !== null ? pct : 35;
+        const offset = RING_CIRC * (1 - barPct / 100);
         ringFill.setAttribute('stroke-dashoffset', offset.toFixed(2));
-        miniFill.style.width = `${pct}%`;
+        miniFill.style.width = `${barPct}%`;
 
-        fields.used.textContent = u.usedTokens !== null ? `${formatTokens(u.usedTokens)} (${u.usedTokens.toLocaleString()})` : `${pct}%`;
-        fields.max.textContent = u.maxTokens !== null ? `${formatTokens(u.maxTokens)} (${u.maxTokens.toLocaleString()})` : '—';
-        fields.inst.textContent = u.instructionTokens !== null ? formatTokens(u.instructionTokens) : '—';
-        fields.conv.textContent = u.conversationTokens !== null ? formatTokens(u.conversationTokens) : '—';
-        fields.free.textContent = u.freeTokens !== null ? formatTokens(u.freeTokens) : '—';
+        setLabels({
+          used: '上下文已用',
+          max: '上下文上限',
+          inst: isEstimated ? '模型与工具' : '系统/指令',
+          conv: isEstimated ? '用户输入' : '对话消息',
+          free: '剩余可用',
+        });
+
+        fields.used.textContent = u.usedTokens !== null
+          ? `${prefix}${formatTokens(u.usedTokens)} (${u.usedTokens.toLocaleString()})`
+          : `${pct}%`;
+        fields.max.textContent = u.maxTokens !== null
+          ? `${formatTokens(u.maxTokens)} (${u.maxTokens.toLocaleString()})`
+          : '—';
+        fields.inst.textContent = u.instructionTokens !== null ? `${prefix}${formatTokens(u.instructionTokens)}` : '—';
+        fields.conv.textContent = u.conversationTokens !== null ? `${prefix}${formatTokens(u.conversationTokens)}` : '—';
+        fields.free.textContent = u.freeTokens !== null ? `${prefix}${formatTokens(u.freeTokens)}` : '—';
 
         if (u.maxTokens > 0 && u.instructionTokens !== null && u.conversationTokens !== null) {
           stackedEl.hidden = false;
@@ -1097,6 +1696,39 @@
         } else {
           stackedEl.hidden = true;
         }
+        if (diagEl) diagEl.textContent = describeUsageSource(u);
+      }
+
+      function resolveUsageFromState(state, opts = {}) {
+        if (!state || typeof state !== 'object') return null;
+        const modelHint = extractModelHint(state, opts.selectedModel ?? latestSelectedModel);
+        const fallbackMaxTokens = inferModelMaxTokens(modelHint, opts.reduxStore ?? latestReduxStore);
+
+        if (state.contextWindowUsage) {
+          const ctxUsage = normalizeContextWindowUsage(state.contextWindowUsage, {
+            state,
+            fallbackMaxTokens,
+            source: opts.source || 'state',
+          });
+          if (ctxUsage) {
+            return { usage: ctxUsage, modelHint, fallbackMaxTokens };
+          }
+        }
+        if (state.costSummary) {
+          const costUsage = normalizeCostSummary(state.costSummary);
+          if (costUsage) {
+            return { usage: costUsage, modelHint, fallbackMaxTokens };
+          }
+        }
+        const estUsage = estimateUsageFromSteps(state, fallbackMaxTokens);
+        if (estUsage) {
+          return { usage: estUsage, modelHint, fallbackMaxTokens };
+        }
+        return { usage: null, modelHint, fallbackMaxTokens };
+      }
+
+      function updateDiagSnapshot(patch) {
+        lastDiagSnapshot = { ...lastDiagSnapshot, ...patch };
       }
 
       function detachProviderSubscription() {
@@ -1125,14 +1757,28 @@
         try {
           providerSub = provider.onDidChange((state) => {
             if (subscribedProvider !== provider) return;
-            const cwu = state && state.contextWindowUsage;
-            const usage = cwu ? normalizeContextWindowUsage(cwu, { state, source: 'provider' }) : null;
-            if (usage) {
-              latestUsage = usage;
-              renderUsage(usage);
+            const res = resolveUsageFromState(state, { source: 'provider' });
+            const stepsCount = Array.isArray(state && state.trajectorySlice && state.trajectorySlice.stepsInSlice)
+              ? state.trajectorySlice.stepsInSlice.length
+              : 0;
+            updateDiagSnapshot({
+              cascadeId,
+              hasContextWindowUsage: Boolean(state && state.contextWindowUsage),
+              hasCostSummary: Boolean(state && state.costSummary),
+              stepsCount,
+              modelHint: res ? res.modelHint : null,
+              inferredMaxTokens: res ? res.fallbackMaxTokens : null,
+              resolvedMode: res && res.usage ? res.usage.mode : null,
+              resolvedSource: res && res.usage ? res.usage.source : null,
+            });
+            if (res && res.usage) {
+              latestUsage = res.usage;
+              renderUsage(res.usage);
             } else if (!document.querySelector(INDICATOR_SELECTOR) && latestUsage && latestUsage.source !== 'fetch') {
               latestUsage = null;
-              renderUsage(null);
+              const idleDiag = '状态: 已连接会话，等待首轮用量数据';
+              updateDiagSnapshot({ diagText: idleDiag });
+              renderUsage(null, idleDiag);
             }
           });
         } catch {
@@ -1153,40 +1799,124 @@
 
         if (target) {
           const hit = findAgentStateProviderFromFiber(target.el, target.cascadeId);
+          if (hit && hit.reduxStore) latestReduxStore = hit.reduxStore;
+          if (hit && hit.selectedModel) latestSelectedModel = hit.selectedModel;
+
           if (hit && hit.provider) {
             syncProviderSubscription(hit.provider, target.cascadeId);
           } else if (switched) {
             detachProviderSubscription();
           }
 
-          const cwu = hit && hit.state && hit.state.contextWindowUsage;
-          const usage = cwu ? normalizeContextWindowUsage(cwu, { state: hit.state, source: hit.source }) : null;
-          if (usage) {
-            latestUsage = usage;
-            renderUsage(usage);
+          const state = hit && hit.state ? hit.state : null;
+          const res = state ? resolveUsageFromState(state, {
+            source: hit.source || 'state',
+            selectedModel: hit.selectedModel,
+            reduxStore: hit.reduxStore,
+          }) : null;
+          const stepsCount = Array.isArray(state && state.trajectorySlice && state.trajectorySlice.stepsInSlice)
+            ? state.trajectorySlice.stepsInSlice.length
+            : 0;
+
+          if (res && res.usage) {
+            latestUsage = res.usage;
+            updateDiagSnapshot({
+              cascadeId: target.cascadeId,
+              providerFound: Boolean(hit && hit.provider),
+              providerSource: hit ? hit.source : null,
+              fiberDepth: hit && typeof hit.fiberDepth === 'number' ? hit.fiberDepth : null,
+              hasContextWindowUsage: Boolean(state && state.contextWindowUsage),
+              hasCostSummary: Boolean(state && state.costSummary),
+              stepsCount,
+              modelHint: res.modelHint,
+              inferredMaxTokens: res.fallbackMaxTokens,
+              resolvedMode: res.usage.mode,
+              resolvedSource: res.usage.source,
+              diagText: describeUsageSource(res.usage),
+            });
+            renderUsage(res.usage);
             return;
           }
+
+          // Fallback: if React Fiber/state had no usable token data, estimate from visible DOM messages.
+          const fallbackMax = res ? res.fallbackMaxTokens : inferModelMaxTokens(extractModelHint(state, latestSelectedModel), latestReduxStore);
+          const domEst = estimateUsageFromDOM(target.el, fallbackMax);
+          if (domEst) {
+            latestUsage = domEst;
+            updateDiagSnapshot({
+              cascadeId: target.cascadeId,
+              providerFound: Boolean(hit && hit.provider),
+              providerSource: hit ? hit.source : null,
+              fiberDepth: hit && typeof hit.fiberDepth === 'number' ? hit.fiberDepth : null,
+              hasContextWindowUsage: Boolean(state && state.contextWindowUsage),
+              hasCostSummary: Boolean(state && state.costSummary),
+              stepsCount,
+              modelHint: res ? res.modelHint : null,
+              inferredMaxTokens: fallbackMax,
+              resolvedMode: domEst.mode,
+              resolvedSource: domEst.source,
+              diagText: describeUsageSource(domEst),
+            });
+            renderUsage(domEst);
+            return;
+          }
+
+          updateDiagSnapshot({
+            cascadeId: target.cascadeId,
+            providerFound: Boolean(hit && hit.provider),
+            providerSource: hit ? hit.source : null,
+            fiberDepth: hit && typeof hit.fiberDepth === 'number' ? hit.fiberDepth : null,
+            hasContextWindowUsage: Boolean(state && state.contextWindowUsage),
+            hasCostSummary: Boolean(state && state.costSummary),
+            stepsCount,
+            modelHint: res ? res.modelHint : null,
+            inferredMaxTokens: fallbackMax,
+            resolvedMode: null,
+            resolvedSource: null,
+          });
         } else {
           detachProviderSubscription();
+          updateDiagSnapshot({
+            cascadeId: null,
+            providerFound: false,
+            providerSource: null,
+            fiberDepth: null,
+            hasContextWindowUsage: false,
+            hasCostSummary: false,
+            stepsCount: 0,
+            resolvedMode: null,
+            resolvedSource: null,
+          });
         }
 
         if (indicatorEl) {
           const parsed = parseIndicatorDOM(indicatorEl);
           if (parsed) {
             latestUsage = parsed;
+            updateDiagSnapshot({
+              resolvedMode: parsed.mode,
+              resolvedSource: parsed.source,
+              diagText: describeUsageSource(parsed),
+            });
             renderUsage(parsed);
             return;
           }
         }
 
         if (!target && !indicatorEl) {
+          const idleDiag = '状态: 等待打开会话';
+          updateDiagSnapshot({ diagText: idleDiag });
           if (latestUsage !== null) {
             latestUsage = null;
-            renderUsage(null);
           }
+          renderUsage(null, idleDiag);
         } else if (switched || (latestUsage && latestUsage.source !== 'fetch')) {
+          const idleDiag = lastDiagSnapshot.providerFound
+            ? '状态: 已连接会话，等待首轮用量数据'
+            : '状态: 已检测到会话视图，未找到用量数据';
+          updateDiagSnapshot({ diagText: idleDiag });
           latestUsage = null;
-          renderUsage(null);
+          renderUsage(null, idleDiag);
         }
       }
 
@@ -1204,9 +1934,15 @@
         try {
           const parsed = JSON.parse(text);
           const cwu = findContextWindowUsage(parsed, 0);
-          const usage = normalizeContextWindowUsage(cwu, { source: 'fetch' });
+          const fallbackMax = inferModelMaxTokens(extractModelHint(null, latestSelectedModel), latestReduxStore);
+          const usage = normalizeContextWindowUsage(cwu, { source: 'fetch', fallbackMaxTokens: fallbackMax });
           if (usage) {
             latestUsage = usage;
+            updateDiagSnapshot({
+              resolvedMode: usage.mode,
+              resolvedSource: usage.source,
+              diagText: describeUsageSource(usage),
+            });
             renderUsage(latestUsage);
           }
         } catch {
@@ -1298,6 +2034,13 @@
         window.removeEventListener('agyhub-ext:theme-changed', onThemeChanged);
         detachProviderSubscription();
         unsubFetch();
+        try {
+          if (window.__AGYHUB_TOKEN_HUD_DEBUG__ === debugFn) {
+            delete window.__AGYHUB_TOKEN_HUD_DEBUG__;
+          }
+        } catch {
+          // Ignore cleanup errors.
+        }
         overlay.destroy();
       };
     },

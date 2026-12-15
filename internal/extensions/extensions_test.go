@@ -112,6 +112,11 @@ func TestTokenHUDAssetCapabilities(t *testing.T) {
 		"tokenGroups",
 		"onDidChange",
 		"detachProviderSubscription",
+		"__reactContainer$",
+		"cascadeContext",
+		"costSummary",
+		"stepsInSlice",
+		"__AGYHUB_TOKEN_HUD_DEBUG__",
 	}
 	for _, tok := range requiredTokens {
 		if !strings.Contains(src, tok) {
