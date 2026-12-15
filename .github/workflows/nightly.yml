@@ -1,0 +1,149 @@
+name: Nightly Build
+
+on:
+  schedule:
+    # Daily at 18:00 UTC (02:00 UTC+8)
+    - cron: "0 18 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Build even if main has no new commits since the last nightly build"
+        required: false
+        default: false
+        type: boolean
+      publish_docker:
+        description: "Build and push nightly multi-arch Docker image to GHCR"
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: nightly-build
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  check:
+    name: Check Changes and Prepare Nightly Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.evaluate.outputs.should_build }}
+      version: ${{ steps.evaluate.outputs.version }}
+      release_name: ${{ steps.evaluate.outputs.release_name }}
+      release_body: ${{ steps.evaluate.outputs.release_body }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Evaluate nightly build state
+        id: evaluate
+        env:
+          FORCE_BUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.force }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          HEAD_SHA="$(git rev-parse HEAD)"
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          DATE_UTC="$(date -u +%Y%m%d)"
+          DATE_ISO="$(date -u +%Y-%m-%d)"
+          BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          PREV_NIGHTLY_SHA="$(git rev-parse -q --verify 'refs/tags/nightly^{commit}' || true)"
+
+          if [[ "${HEAD_SHA}" == "${PREV_NIGHTLY_SHA}" && "${FORCE_BUILD}" != "true" ]]; then
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Nightly Build Skipped"
+              echo ""
+              echo "No new commits since the previous \`nightly\` build (\`${SHORT_SHA}\`)."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "No new commits since previous nightly (${SHORT_SHA}); skipping build."
+            exit 0
+          fi
+
+          VERSION="nightly-${DATE_UTC}-${SHORT_SHA}"
+          RELEASE_NAME="Nightly Build (${DATE_ISO})"
+          IMAGE_NAME="ghcr.io/${GITHUB_REPOSITORY,,}"
+
+          range=""
+          if [[ -n "${PREV_NIGHTLY_SHA}" ]] && git merge-base --is-ancestor "${PREV_NIGHTLY_SHA}" "${HEAD_SHA}"; then
+            range="${PREV_NIGHTLY_SHA}..HEAD"
+            changelog_heading="Changes since previous nightly (${PREV_NIGHTLY_SHA:0:7})"
+          else
+            latest_stable="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)"
+            if [[ -n "${latest_stable}" ]]; then
+              range="${latest_stable}..HEAD"
+              changelog_heading="Changes since ${latest_stable}"
+            else
+              changelog_heading="Recent commits"
+            fi
+          fi
+
+          if [[ -n "${range}" ]]; then
+            commits="$(git log --no-merges --pretty=format:'- %s (%h)' -n 50 "${range}" || true)"
+            if [[ -z "${commits}" ]]; then
+              commits="$(git log --pretty=format:'- %s (%h)' -n 50 "${range}" || true)"
+            fi
+          else
+            commits="$(git log --no-merges --pretty=format:'- %s (%h)' -n 20 || true)"
+            if [[ -z "${commits}" ]]; then
+              commits="$(git log --pretty=format:'- %s (%h)' -n 20 || true)"
+            fi
+          fi
+
+          if [[ -z "${commits}" ]]; then
+            commits="- No new commit entries found."
+          fi
+
+          {
+            echo "should_build=true"
+            echo "version=${VERSION}"
+            echo "release_name=${RELEASE_NAME}"
+            echo "release_body<<__AGYHUB_RELEASE_BODY_EOF__"
+            cat <<EOF
+          > [!WARNING]
+          > This is an automated **rolling nightly test build** from \`main\` and may be unstable. For production use, prefer the latest stable release.
+
+          - **Version:** \`${VERSION}\`
+          - **Commit:** \`${HEAD_SHA}\`
+          - **Built At:** \`${BUILT_AT}\`
+          - **Docker Image:** \`${IMAGE_NAME}:nightly\` (also \`${IMAGE_NAME}:nightly-${DATE_UTC}\`, \`${IMAGE_NAME}:sha-${SHORT_SHA}\`)
+
+          ### Quick CLI Install / Update
+
+          \`\`\`bash
+          curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/scripts/install.sh | sh -s -- --nightly --force
+          \`\`\`
+
+          ### ${changelog_heading}
+
+          ${commits}
+          EOF
+            echo "__AGYHUB_RELEASE_BODY_EOF__"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Prepared nightly build: version=${VERSION}, commit=${SHORT_SHA}"
+
+  build-and-publish:
+    name: Build and Publish Nightly
+    needs: check
+    if: ${{ needs.check.outputs.should_build == 'true' }}
+    uses: ./.github/workflows/release.yml
+    with:
+      version: ${{ needs.check.outputs.version }}
+      tag: nightly
+      asset_version: nightly
+      release_name: ${{ needs.check.outputs.release_name }}
+      release_body: ${{ needs.check.outputs.release_body }}
+      target: all
+      run_tests: true
+      publish_release: true
+      publish_docker: ${{ github.event_name == 'schedule' || inputs.publish_docker }}
+      prerelease: true
+      is_nightly: true
+    secrets: inherit
