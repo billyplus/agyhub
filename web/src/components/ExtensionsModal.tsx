@@ -16,10 +16,12 @@ interface ThemePresetMeta {
   bg: string
   card: string
   accent: string
+  glass?: boolean
 }
 
 const THEME_PRESETS: ThemePresetMeta[] = [
   { id: 'default', label: '原生默认', desc: '保留原生配色', bg: '#101010', card: '#191919', accent: '#007acc' },
+  { id: 'liquid-glass', label: 'Liquid Glass', desc: '液态玻璃高对比暗色', bg: '#121317', card: '#292A2E', accent: '#AAC7FF', glass: true },
   { id: 'midnight', label: '深空蓝黑', desc: '深邃护眼蓝黑', bg: '#0b1120', card: '#111827', accent: '#38bdf8' },
   { id: 'catppuccin-mocha', label: 'Catppuccin', desc: '柔和暖紫暗色', bg: '#1e1e2e', card: '#313244', accent: '#cba6f7' },
   { id: 'nord', label: 'Nord 极光', desc: '北欧低饱和冷灰', bg: '#2e3440', card: '#3b4252', accent: '#88c0d0' },
@@ -287,7 +289,17 @@ export const ExtensionsModal: React.FC<ExtensionsModalProps> = ({ open, config, 
                         >
                           <span
                             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-black/15"
-                            style={{ backgroundColor: preset.bg }}
+                            style={
+                              preset.glass
+                                ? {
+                                    backgroundColor: preset.bg,
+                                    backgroundImage:
+                                      'radial-gradient(circle at 28% 22%, rgba(62, 144, 255, 0.35), transparent 65%), radial-gradient(circle at 78% 82%, rgba(104, 211, 255, 0.22), transparent 60%)',
+                                    borderColor: 'rgba(255, 255, 255, 0.16)',
+                                    boxShadow: 'inset 0 1px 0 rgba(255, 255, 255, 0.22)',
+                                  }
+                                : { backgroundColor: preset.bg }
+                            }
                           >
                             <span
                               className="h-3 w-3 rounded-full"
