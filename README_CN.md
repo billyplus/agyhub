@@ -69,6 +69,12 @@ flowchart LR
   - **LAN 直连反代（`lan_proxy`）**：Agent 内置支持 WebSocket 的反向代理，适合局域网或 Tailscale 设备低延迟直连。
 - **默认强安全（Secure-by-Default）**：
   - 默认仅监听回环地址 `127.0.0.1`；未显式配置密码或 Token 时启动自动生成强随机密钥；内置登录失败限速保护；反代访问强制经过一次性 Ticket 换取短期 `HttpOnly` Session Cookie 后才放行流量。
+- **内置 Hub 扩展插件系统**：
+  - 由 Server 统一管理（SQLite 持久化）并实时同步至所有 Agent，通过 `/_agyhub/ext/` 无侵入注入被代理的 `agy --hub` 页面，可在 Web 控制台「扩展设置」弹窗中一键配置：
+  - **`theme`（主题外观）**：内置 7 款预设（含 **Liquid Glass 液态玻璃**、`midnight`、`catppuccin-mocha`、`nord`、`tokyo-night`、`soft-light` 与原生默认），支持零闪烁（Zero-FOUC）首屏应用及 `85%`–`125%` 字体缩放。
+  - **`token-hud`（用量监控）**：读取当前会话状态实时展示上下文与 Token 用量、可配置阈值预警，并支持**每周剩余配额（Weekly Quota）**与重置倒计时展示。
+  - **`node-badge`（节点标识）**：展示当前节点名称胶囊、顶部主题色条，并支持自动为浏览器标签页标题添加节点前缀，多窗口切换不混淆。
+  - **共享 `docked-top` 顶部停靠栏（默认）**：`token-hud` 与 `node-badge` 默认协同停靠在统一的顶部栏中避免遮挡页面，也可按需切换为悬浮角落布局。
 
 ## 安装方式
 
@@ -234,6 +240,7 @@ agyhub all --listen :18300 --agent-token "your-secret-token"
 │   ├── agent/            # Agent 客户端、agy 进程托管 (supervisor) 与本地反代
 │   ├── config/           # YAML 配置、环境变量与版本定义
 │   ├── desktop/          # 桌面端托盘、多窗口与模式管理
+│   ├── extensions/       # 内置 Hub 扩展插件资源与运行时 SDK
 │   ├── protocol/         # Server <-> Agent 通信协议定义
 │   ├── server/           # Web API、WebSocket Hub、鉴权、SQLite 存储与隧道网关
 │   └── tunnel/           # yamux over WebSocket 隧道封装

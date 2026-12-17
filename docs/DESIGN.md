@@ -129,8 +129,17 @@ Press Ctrl-C to stop the server.
 - 技术栈：React 19 + TypeScript + Vite + Tailwind CSS v4 + `lucide-react`。
 - 核心页面与组件：
   - **登录页**：当服务端开启密码保护时自动拦截展示。
-  - **顶部概览与工具栏**：实时 WS 连接状态、总节点数 / 在线数 / 运行中 Hub 数统计、批量启动/更新、搜索与 OS/状态筛选、卡片/列表视图切换、深色/浅色主题切换、「添加节点」接入向导。
+  - **顶部概览与工具栏**：实时 WS 连接状态、总节点数 / 在线数 / 运行中 Hub 数统计、批量启动/更新、搜索与 OS/状态筛选、卡片/列表视图切换、深色/浅色主题切换、「扩展设置」弹窗、「添加节点」接入向导。
   - **节点卡片与操作**：OS/架构徽章、IP 与端口、状态徽章、Server/CLI 版本号、运行时长；主按钮「打开 Hub」（自动携带最新 `#t=` 打开新标签页）、启停/重启、更新 `agy`、实时日志抽屉、节点配置弹窗、删除离线节点。
+
+### 4. Hub 扩展注入与内置插件系统（`internal/extensions`）
+
+- **配置管理与下发**：由 Server 维护 `ExtensionsConfig`（SQLite 持久化）并通过协议同步至所有 Agent；Web 前端通过 `ExtensionsModal` 提供统一开关与参数配置。
+- **HTML 注入与运行时 SDK（`runtime.js`）**：反代层在注入 `/_agyhub/ext/` 资源时于 `<head>` 阶段同步应用主题预设（零 FOUC），并提供共享的 `docked-top` 顶部停靠栏协调器与本地状态存储。
+- **内置官方插件**：
+  - **`theme`**：提供 `default`、`liquid-glass`（液态玻璃暗色设计系统）、`midnight`、`catppuccin-mocha`、`nord`、`tokyo-night`、`soft-light` 7 种预设及字体缩放（`85%`–`125%`）。
+  - **`token-hud`**：通过会话状态与 Fiber 查找（含成本/步数兜底）实时展示上下文用量、阈值预警及每周剩余配额与重置倒计时，默认停靠于 `docked-top` 栏并适配 Liquid Glass 主题。
+  - **`node-badge`**：提供节点标识胶囊、顶部色条（`accentBar`）与标签页标题前缀（`updateTitle`），默认停靠于 `docked-top` 栏。
 
 ---
 
@@ -145,6 +154,7 @@ agyhub/
 │   └── DESIGN.md             # 架构与设计文档
 ├── internal/
 │   ├── config/               # YAML / 环境变量 / CLI 配置与稳定 NodeID 持久化
+│   ├── extensions/           # 内置 Hub 扩展插件资源（theme / token-hud / node-badge）与运行时 SDK
 │   ├── protocol/             # Server ↔ Agent / UI 消息与数据模型
 │   ├── agent/
 │   │   ├── client.go         # WS 建连、心跳、重连、指令执行

@@ -69,6 +69,12 @@ flowchart LR
   - **LAN Reverse Proxy (`lan_proxy`)**: Built-in WebSocket-capable reverse proxy on each Agent for direct low-latency access over LAN or Tailscale.
 - **Secure by Default**:
   - Loopback-only default bindings (`127.0.0.1`), auto-generated strong random credentials when omitted, login failure rate limiting, and mandatory single-use ticket exchange (`/_agyhub/auth?ticket=...`) before forwarding proxy traffic.
+- **Built-in Hub Extensions**:
+  - Server-managed plugin configuration persisted in SQLite and synced to all Agents (`Extensions` modal in the Web Console), injected cleanly into proxied `agy --hub` pages via `/_agyhub/ext/`.
+  - **`theme`**: 7 built-in presets (including **Liquid Glass**, `midnight`, `catppuccin-mocha`, `nord`, `tokyo-night`, `soft-light`, and `default`) with zero-FOUC bootstrap and configurable font scaling (`85%`–`125%`).
+  - **`token-hud`**: Live context & token usage HUD from active conversation state, configurable warning threshold, and **weekly remaining quota** with reset countdown.
+  - **`node-badge`**: Per-node identification pill, top accent bar, and optional browser tab title prefix to distinguish multiple Hub windows.
+  - **Shared `docked-top` Bar (Default)**: `token-hud` and `node-badge` dock into a coordinated top bar by default, with optional floating corner positions.
 
 ## Installation
 
@@ -234,6 +240,7 @@ agyhub all --listen :18300 --agent-token "your-secret-token"
 │   ├── agent/            # Agent client, agy process supervisor, and local proxy
 │   ├── config/           # YAML configuration, env vars, and version info
 │   ├── desktop/          # Desktop tray, multi-window, and mode management
+│   ├── extensions/       # Built-in Hub extension assets & runtime SDK
 │   ├── protocol/         # Server <-> Agent protocol definitions
 │   ├── server/           # Web API, WebSocket hub, auth, SQLite store, and tunnel gateway
 │   └── tunnel/           # yamux-over-WebSocket tunnel wrapper
