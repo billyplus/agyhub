@@ -18,6 +18,157 @@
     return `${s.replace(/\.?0+$/, '')}M`;
   }
 
+  function parseResetTimestampMs(resetTime) {
+    if (!resetTime) return null;
+    if (typeof resetTime === 'number' && Number.isFinite(resetTime)) {
+      return resetTime > 1e12 ? resetTime : resetTime * 1000;
+    }
+    if (typeof resetTime === 'string') {
+      const trimmed = resetTime.trim();
+      if (!trimmed) return null;
+      const ms = Date.parse(trimmed);
+      if (Number.isFinite(ms)) return ms;
+      const num = Number(trimmed);
+      if (Number.isFinite(num) && num > 0) return num > 1e12 ? num : num * 1000;
+      return null;
+    }
+    if (typeof resetTime === 'object') {
+      const sec = Number(resetTime.seconds ?? resetTime.Seconds ?? 0);
+      if (Number.isFinite(sec) && sec > 0) return sec * 1000;
+    }
+    return null;
+  }
+
+  function formatResetCountdown(resetTime) {
+    const targetMs = parseResetTimestampMs(resetTime);
+    if (!targetMs) return '—';
+    const diffMs = targetMs - Date.now();
+    if (diffMs <= 0) return '即将重置';
+    const totalMins = Math.floor(diffMs / 60000);
+    const days = Math.floor(totalMins / (60 * 24));
+    const hours = Math.floor((totalMins % (60 * 24)) / 60);
+    const mins = totalMins % 60;
+    if (days > 0) return `${days}天${hours}小时后`;
+    if (hours > 0) return `${hours}小时${mins}分后`;
+    return `${Math.max(1, mins)}分钟后`;
+  }
+
+  function normalizeQuotaCandidate(cfg) {
+    if (!cfg || typeof cfg !== 'object') return null;
+    const qi = cfg.quotaInfo || cfg.quota_info;
+    if (!qi || typeof qi !== 'object') return null;
+    const rawFrac = qi.remainingFraction ?? qi.remaining_fraction;
+    const frac = rawFrac === undefined || rawFrac === null ? null : Number(rawFrac);
+    if (frac === null || !Number.isFinite(frac)) return null;
+    const clamped = Math.max(0, Math.min(1, frac));
+    return {
+      label: cfg.label || cfg.modelName || cfg.modelId || cfg.model || '',
+      modelId: cfg.modelId || cfg.model || '',
+      remainingFraction: clamped,
+      percent: Math.round(clamped * 100),
+      resetTime: qi.resetTime ?? qi.reset_time ?? null,
+    };
+  }
+
+  function extractQuotaFromObject(rootObj, modelHint, depth = 0, out = { models: [], plan: null }) {
+    if (!rootObj || typeof rootObj !== 'object' || depth > 5) return out;
+    if (Array.isArray(rootObj)) {
+      for (const item of rootObj) {
+        if (item && typeof item === 'object') {
+          const cand = normalizeQuotaCandidate(item);
+          if (cand) out.models.push(cand);
+          else extractQuotaFromObject(item, modelHint, depth + 1, out);
+        }
+      }
+      return out;
+    }
+
+    const directCand = normalizeQuotaCandidate(rootObj);
+    if (directCand) out.models.push(directCand);
+
+    const ps = rootObj.planStatus || rootObj.plan_status;
+    if (ps && typeof ps === 'object' && !out.plan) {
+      const promptAvail = toNonNegativeNumber(ps.availablePromptCredits ?? ps.available_prompt_credits);
+      const flowAvail = toNonNegativeNumber(ps.availableFlowCredits ?? ps.available_flow_credits);
+      const pi = ps.planInfo || ps.plan_info;
+      const promptTotal = pi ? toPositiveNumber(pi.monthlyPromptCredits ?? pi.monthly_prompt_credits) : null;
+      const flowTotal = pi ? toPositiveNumber(pi.monthlyFlowCredits ?? pi.monthly_flow_credits) : null;
+      if (promptAvail !== null || flowAvail !== null) {
+        out.plan = {
+          planName: (pi && (pi.planName || pi.plan_name || pi.teamsTier)) || '',
+          promptAvail,
+          promptTotal,
+          flowAvail,
+          flowTotal,
+        };
+      }
+    }
+
+    for (const key of Object.keys(rootObj)) {
+      if (
+        key === 'stepsInSlice' ||
+        key === 'generatorMetadatasInSlice' ||
+        key === 'trajectorySlice' ||
+        key === 'messages'
+      ) {
+        continue;
+      }
+      const val = rootObj[key];
+      if (val && typeof val === 'object') {
+        extractQuotaFromObject(val, modelHint, depth + 1, out);
+      }
+    }
+    return out;
+  }
+
+  function resolveWeeklyQuota(reduxStore, cachedFetchQuota, modelHint) {
+    let extracted = { models: [], plan: null };
+    if (reduxStore && typeof reduxStore.getState === 'function') {
+      try {
+        const st = reduxStore.getState();
+        if (st && typeof st === 'object') {
+          extracted = extractQuotaFromObject(st, modelHint, 0, { models: [], plan: null });
+        }
+      } catch {
+        // Ignore Redux inspection errors.
+      }
+    }
+
+    const models = extracted.models.length > 0
+      ? extracted.models
+      : (cachedFetchQuota && Array.isArray(cachedFetchQuota.models) ? cachedFetchQuota.models : []);
+    const plan = extracted.plan || (cachedFetchQuota && cachedFetchQuota.plan) || null;
+
+    if (models.length === 0 && !plan) return null;
+
+    let active = null;
+    if (models.length > 0) {
+      if (modelHint) {
+        const hintLower = String(modelHint).toLowerCase();
+        active = models.find((m) =>
+          [m.label, m.modelId].some((v) => v && String(v).toLowerCase() === hintLower)
+        ) || models.find((m) =>
+          [m.label, m.modelId].some((v) => v && String(v).toLowerCase().includes(hintLower))
+        );
+      }
+      if (!active) active = models[0];
+    }
+
+    let percent = active ? active.percent : null;
+    let resetTime = active ? active.resetTime : null;
+    if (percent === null && plan && plan.promptAvail !== null && plan.promptTotal) {
+      percent = Math.max(0, Math.min(100, Math.round((plan.promptAvail / plan.promptTotal) * 100)));
+    }
+
+    return {
+      percent,
+      resetTime,
+      modelLabel: active ? active.label : '',
+      plan,
+      modelsCount: models.length,
+    };
+  }
+
   function toPositiveNumber(v) {
     if (typeof v === 'bigint') {
       const n = Number(v);
@@ -1233,6 +1384,45 @@
       white-space: nowrap;
       border: 0;
     }
+    .quota-badge {
+      font-size: 10px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: color-mix(in srgb, var(--quota-color, #34d399) 14%, transparent);
+      color: var(--quota-color, #34d399);
+      white-space: nowrap;
+    }
+    .hud.docked-popover {
+      position: fixed;
+      top: 34px;
+      right: 10px;
+      left: auto;
+      bottom: auto;
+      min-width: 248px;
+      max-width: min(320px, calc(100vw - 20px));
+      padding: 10px;
+    }
+    .hud.docked-popover .bar-row {
+      display: none;
+    }
+    .hud.docked-popover .details {
+      margin-top: 0;
+      padding-top: 0;
+      border-top: 0;
+    }
+    @media (max-width: 640px) {
+      .hud.docked-popover {
+        top: auto;
+        left: 8px;
+        right: 8px;
+        bottom: 8px;
+        max-width: none;
+        border-radius: 14px;
+        padding: 12px;
+      }
+    }
   `;
 
   const RING_CIRC = 2 * Math.PI * 8.5;
@@ -1256,6 +1446,7 @@
             <div class="metrics-top">
               <span class="pct">--%</span>
               <span class="tok-text">等待会话</span>
+              <span class="quota-badge" hidden></span>
               <span class="source-tag" hidden></span>
               <span class="compacted-tag" hidden>已压缩</span>
             </div>
@@ -1274,6 +1465,8 @@
           <span class="kv-label"><span class="dot dot-inst"></span><span class="kv-label-text" data-label="inst">系统/指令</span></span><span class="kv-val" data-field="inst">—</span>
           <span class="kv-label"><span class="dot dot-conv"></span><span class="kv-label-text" data-label="conv">对话消息</span></span><span class="kv-val" data-field="conv">—</span>
           <span class="kv-label"><span class="kv-label-text" data-label="free">剩余可用</span></span><span class="kv-val" data-field="free">—</span>
+          <span class="kv-label"><span class="kv-label-text" data-label="quota">周剩余额度</span></span><span class="kv-val" data-field="quota">—</span>
+          <span class="kv-label"><span class="kv-label-text" data-label="quotaReset">额度重置</span></span><span class="kv-val" data-field="quotaReset">—</span>
         </div>
         <div class="diag-row" data-field="diag">状态: 等待会话</div>
         <div class="theme-row" hidden>
@@ -1294,11 +1487,14 @@
     id: 'token-hud',
     name: 'Token 用量 HUD',
     onInit(ctx) {
-      const defaultPos = (ctx.options && ctx.options.position) || 'top-right';
+      const defaultPos = (ctx.options && ctx.options.position) || 'docked-top';
+      const isDockedTop = defaultPos === 'docked-top' && typeof ctx.acquireDockedBar === 'function';
       const warnThreshold = Number((ctx.options && ctx.options.warnThreshold) || 80);
       let compact = ctx.storage.get('compact', Boolean(ctx.options && ctx.options.compact));
       let expanded = false;
       let latestUsage = null;
+      let latestQuota = null;
+      let cachedFetchQuota = null;
       let liveRegionTimer = null;
 
       const overlay = ctx.mountShadow({
@@ -1314,6 +1510,7 @@
       const ringFill = root.querySelector('.ring-fill');
       const pctEl = root.querySelector('.pct');
       const tokEl = root.querySelector('.tok-text');
+      const quotaBadgeEl = root.querySelector('.quota-badge');
       const sourceTag = root.querySelector('.source-tag');
       const compactedTag = root.querySelector('.compacted-tag');
       const miniFill = root.querySelector('.progress-mini-fill');
@@ -1325,12 +1522,16 @@
       const themeRow = root.querySelector('.theme-row');
       const themeSelect = root.querySelector('.theme-select');
       const diagEl = root.querySelector('[data-field="diag"]');
+      const compactBtn = root.querySelector('[data-action="compact"]');
+      const resetPosBtn = root.querySelector('[data-action="reset-pos"]');
       const labels = {
         used: root.querySelector('[data-label="used"]'),
         max: root.querySelector('[data-label="max"]'),
         inst: root.querySelector('[data-label="inst"]'),
         conv: root.querySelector('[data-label="conv"]'),
         free: root.querySelector('[data-label="free"]'),
+        quota: root.querySelector('[data-label="quota"]'),
+        quotaReset: root.querySelector('[data-label="quotaReset"]'),
       };
       const fields = {
         used: root.querySelector('[data-field="used"]'),
@@ -1338,7 +1539,96 @@
         inst: root.querySelector('[data-field="inst"]'),
         conv: root.querySelector('[data-field="conv"]'),
         free: root.querySelector('[data-field="free"]'),
+        quota: root.querySelector('[data-field="quota"]'),
+        quotaReset: root.querySelector('[data-field="quotaReset"]'),
       };
+
+      let docked = null;
+      let dockedInline = null;
+      if (isDockedTop) {
+        docked = ctx.acquireDockedBar();
+        hud.classList.add('docked-popover');
+        hud.hidden = true;
+        detailsEl.hidden = false;
+        if (compactBtn) compactBtn.hidden = true;
+        if (resetPosBtn) resetPosBtn.hidden = true;
+
+        const wrap = document.createElement('div');
+        wrap.style.cssText = 'display:inline-flex;align-items:center;gap:6px;min-width:0;';
+        wrap.innerHTML = `
+          <style>
+            .th-docked-btn {
+              display: inline-flex;
+              align-items: center;
+              gap: 6px;
+              padding: 2px 7px;
+              border: 1px solid rgba(148, 163, 184, 0.24);
+              border-radius: 999px;
+              background: rgba(148, 163, 184, 0.08);
+              color: inherit;
+              font-family: inherit;
+              font-size: 11.5px;
+              line-height: 1.25;
+              cursor: pointer;
+              white-space: nowrap;
+            }
+            .th-docked-btn:hover {
+              background: rgba(148, 163, 184, 0.16);
+            }
+            .th-docked-dot {
+              width: 7px;
+              height: 7px;
+              border-radius: 999px;
+              background: var(--th-level, #34d399);
+              flex-shrink: 0;
+            }
+            .th-docked-ctx {
+              font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+              font-variant-numeric: tabular-nums;
+              font-weight: 600;
+            }
+            .th-docked-sep {
+              opacity: 0.35;
+            }
+            .th-docked-quota {
+              font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+              font-variant-numeric: tabular-nums;
+              font-weight: 600;
+              color: var(--th-quota, #34d399);
+            }
+            .th-docked-caret {
+              font-size: 10px;
+              opacity: 0.7;
+            }
+            @media (max-width: 560px) {
+              .th-docked-max { display: none; }
+              .th-docked-qprefix-long { display: none; }
+            }
+            @media (min-width: 561px) {
+              .th-docked-qprefix-short { display: none; }
+            }
+          </style>
+          <button type="button" class="th-docked-btn" aria-expanded="false" title="点击展开 Token 与周额度明细">
+            <span class="th-docked-dot" aria-hidden="true"></span>
+            <span class="th-docked-ctx"><span class="th-docked-pct">--%</span> <span class="th-docked-used">等待</span><span class="th-docked-max"></span></span>
+            <span class="th-docked-sep" aria-hidden="true">|</span>
+            <span class="th-docked-quota"><span class="th-docked-qprefix-long">周余 </span><span class="th-docked-qprefix-short">余</span><span class="th-docked-qval">—</span></span>
+            <span class="th-docked-caret" aria-hidden="true">▾</span>
+          </button>
+        `;
+        docked.rightSlot.appendChild(wrap);
+        const btn = wrap.querySelector('.th-docked-btn');
+        dockedInline = {
+          wrap,
+          btn,
+          pct: wrap.querySelector('.th-docked-pct'),
+          used: wrap.querySelector('.th-docked-used'),
+          max: wrap.querySelector('.th-docked-max'),
+          quotaWrap: wrap.querySelector('.th-docked-quota'),
+          qval: wrap.querySelector('.th-docked-qval'),
+          caret: wrap.querySelector('.th-docked-caret'),
+        };
+      }
 
       function announce(msg) {
         if (!liveEl) return;
@@ -1396,6 +1686,7 @@
       }
 
       function restorePosition() {
+        if (isDockedTop) return;
         const saved = ctx.storage.get('pos', null);
         if (saved && typeof saved.left === 'number' && typeof saved.top === 'number') {
           moveTo(saved.left, saved.top, false);
@@ -1405,7 +1696,7 @@
       }
 
       function clampCurrentPosition() {
-        if (!hud.style.left || hud.style.transform) return;
+        if (isDockedTop || !hud.style.left || hud.style.transform) return;
         const rect = hud.getBoundingClientRect();
         moveTo(rect.left, rect.top, false);
       }
@@ -1487,10 +1778,19 @@
         // Ignore non-writable window errors.
       }
 
-      summaryBtn.addEventListener('click', () => {
-        expanded = !expanded;
-        detailsEl.hidden = !expanded;
-        summaryBtn.setAttribute('aria-expanded', String(expanded));
+      function setExpanded(next) {
+        expanded = Boolean(next);
+        if (isDockedTop) {
+          hud.hidden = !expanded;
+          detailsEl.hidden = false;
+          if (dockedInline) {
+            dockedInline.btn.setAttribute('aria-expanded', String(expanded));
+            dockedInline.caret.textContent = expanded ? '▴' : '▾';
+          }
+        } else {
+          detailsEl.hidden = !expanded;
+          summaryBtn.setAttribute('aria-expanded', String(expanded));
+        }
         if (expanded) {
           populateQuickTheme();
           if (nativeActionBtn) {
@@ -1498,7 +1798,31 @@
           }
         }
         requestAnimationFrame(clampCurrentPosition);
-      });
+      }
+
+      summaryBtn.addEventListener('click', () => setExpanded(!expanded));
+      if (dockedInline) {
+        dockedInline.btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          setExpanded(!expanded);
+        });
+      }
+
+      const onDocPointerDown = (e) => {
+        if (!isDockedTop || !expanded) return;
+        const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+        if (path.includes(hud) || (dockedInline && path.includes(dockedInline.btn))) return;
+        setExpanded(false);
+      };
+      const onDocKeyDown = (e) => {
+        if (isDockedTop && expanded && e.key === 'Escape') {
+          setExpanded(false);
+        }
+      };
+      if (isDockedTop) {
+        document.addEventListener('pointerdown', onDocPointerDown);
+        document.addEventListener('keydown', onDocKeyDown);
+      }
 
       if (nativeActionBtn) {
         nativeActionBtn.hidden = !document.querySelector(INDICATOR_SELECTOR);
@@ -1559,15 +1883,72 @@
         return '来源: 实时上下文';
       }
 
+      function renderQuota() {
+        const isLG = hud.classList.contains('liquid-glass');
+        const modelHint = lastDiagSnapshot.modelHint || extractModelHint(null, latestSelectedModel);
+        const q = resolveWeeklyQuota(latestReduxStore, cachedFetchQuota, modelHint);
+        latestQuota = q;
+
+        if (!q || q.percent === null) {
+          const muted = isLG ? '#8B91A0' : '#94a3b8';
+          if (quotaBadgeEl) {
+            quotaBadgeEl.hidden = true;
+            quotaBadgeEl.textContent = '';
+          }
+          if (dockedInline) {
+            dockedInline.qval.textContent = '—';
+            dockedInline.quotaWrap.style.setProperty('--th-quota', muted);
+          }
+          if (fields.quota) {
+            if (q && q.plan && q.plan.promptAvail !== null) {
+              fields.quota.textContent = `${q.plan.promptAvail} Credits`;
+            } else {
+              fields.quota.textContent = '—';
+            }
+          }
+          if (fields.quotaReset) fields.quotaReset.textContent = '—';
+          return;
+        }
+
+        const qLevel = q.percent <= 10 ? 'danger' : q.percent <= 30 ? 'warn' : 'ok';
+        const qColor = isLG
+          ? (qLevel === 'danger' ? '#FFB4AA' : qLevel === 'warn' ? '#FFD60A' : '#30D158')
+          : (qLevel === 'danger' ? '#f87171' : qLevel === 'warn' ? '#fbbf24' : '#34d399');
+
+        if (quotaBadgeEl) {
+          quotaBadgeEl.hidden = false;
+          quotaBadgeEl.textContent = `周余 ${q.percent}%`;
+          quotaBadgeEl.style.setProperty('--quota-color', qColor);
+        }
+        if (dockedInline) {
+          dockedInline.qval.textContent = `${q.percent}%`;
+          dockedInline.quotaWrap.style.setProperty('--th-quota', qColor);
+        }
+        if (fields.quota) {
+          const modelPart = q.modelLabel ? ` (${q.modelLabel})` : '';
+          fields.quota.textContent = `${q.percent}%${modelPart}`;
+        }
+        if (fields.quotaReset) {
+          fields.quotaReset.textContent = formatResetCountdown(q.resetTime);
+        }
+      }
+
       function renderUsage(u, diagText) {
         const isLG = hud.classList.contains('liquid-glass');
         if (diagText) latestDiagText = diagText;
 
         if (!u) {
+          const idleColor = isLG ? '#8B91A0' : '#94a3b8';
           hud.setAttribute('data-level', 'idle');
-          hud.style.setProperty('--level-color', isLG ? '#8B91A0' : '#94a3b8');
+          hud.style.setProperty('--level-color', idleColor);
           pctEl.textContent = 'Ctx';
           tokEl.textContent = '等待会话';
+          if (dockedInline) {
+            dockedInline.pct.textContent = 'Ctx';
+            dockedInline.used.textContent = '等待';
+            dockedInline.max.textContent = '';
+            dockedInline.btn.style.setProperty('--th-level', idleColor);
+          }
           if (sourceTag) {
             sourceTag.hidden = true;
             sourceTag.textContent = '';
@@ -1585,6 +1966,7 @@
           });
           Object.values(fields).forEach((el) => { if (el) el.textContent = '—'; });
           if (diagEl) diagEl.textContent = latestDiagText;
+          renderQuota();
           return;
         }
 
@@ -1594,6 +1976,12 @@
           hud.style.setProperty('--level-color', okColor);
           pctEl.textContent = 'Tok';
           tokEl.textContent = `总计 ${formatTokens(u.usedTokens)}`;
+          if (dockedInline) {
+            dockedInline.pct.textContent = 'Tok';
+            dockedInline.used.textContent = formatTokens(u.usedTokens);
+            dockedInline.max.textContent = '';
+            dockedInline.btn.style.setProperty('--th-level', okColor);
+          }
           if (sourceTag) {
             sourceTag.hidden = false;
             sourceTag.textContent = '累计';
@@ -1626,6 +2014,7 @@
             stackedEl.hidden = true;
           }
           if (diagEl) diagEl.textContent = describeUsageSource(u);
+          renderQuota();
           return;
         }
 
@@ -1653,6 +2042,12 @@
           tokEl.textContent = `${prefix}${formatTokens(u.usedTokens)} 已用`;
         } else {
           tokEl.textContent = '上下文占用';
+        }
+        if (dockedInline) {
+          dockedInline.btn.style.setProperty('--th-level', color);
+          dockedInline.pct.textContent = pct !== null ? `${prefix}${pct}%` : 'Tok';
+          dockedInline.used.textContent = u.usedTokens !== null ? `${prefix}${formatTokens(u.usedTokens)}` : '上下文';
+          dockedInline.max.textContent = u.maxTokens !== null ? `/${formatTokens(u.maxTokens)}` : '';
         }
 
         if (sourceTag) {
@@ -1697,6 +2092,7 @@
           stackedEl.hidden = true;
         }
         if (diagEl) diagEl.textContent = describeUsageSource(u);
+        renderQuota();
       }
 
       function resolveUsageFromState(state, opts = {}) {
@@ -1922,28 +2318,43 @@
 
       // Supplementary JSON transport tap for fallback gRPC-Web JSON mode.
       const unsubFetch = ctx.onFetchResponse(({ text }) => {
-        if (
-          !text ||
-          (!text.includes('contextWindowUsage') &&
-            !text.includes('context_window_usage') &&
-            !text.includes('estimatedTokensUsed') &&
-            !text.includes('estimated_tokens_used'))
-        ) {
-          return;
-        }
+        if (!text) return;
+        const hasUsage =
+          text.includes('contextWindowUsage') ||
+          text.includes('context_window_usage') ||
+          text.includes('estimatedTokensUsed') ||
+          text.includes('estimated_tokens_used');
+        const hasQuota =
+          text.includes('quotaInfo') ||
+          text.includes('quota_info') ||
+          text.includes('remainingFraction') ||
+          text.includes('remaining_fraction') ||
+          text.includes('planStatus') ||
+          text.includes('plan_status');
+        if (!hasUsage && !hasQuota) return;
+
         try {
           const parsed = JSON.parse(text);
-          const cwu = findContextWindowUsage(parsed, 0);
-          const fallbackMax = inferModelMaxTokens(extractModelHint(null, latestSelectedModel), latestReduxStore);
-          const usage = normalizeContextWindowUsage(cwu, { source: 'fetch', fallbackMaxTokens: fallbackMax });
-          if (usage) {
-            latestUsage = usage;
-            updateDiagSnapshot({
-              resolvedMode: usage.mode,
-              resolvedSource: usage.source,
-              diagText: describeUsageSource(usage),
-            });
-            renderUsage(latestUsage);
+          if (hasQuota) {
+            const q = extractQuotaFromObject(parsed, lastDiagSnapshot.modelHint, 0, { models: [], plan: null });
+            if (q.models.length > 0 || q.plan) {
+              cachedFetchQuota = q;
+              renderQuota();
+            }
+          }
+          if (hasUsage) {
+            const cwu = findContextWindowUsage(parsed, 0);
+            const fallbackMax = inferModelMaxTokens(extractModelHint(null, latestSelectedModel), latestReduxStore);
+            const usage = normalizeContextWindowUsage(cwu, { source: 'fetch', fallbackMaxTokens: fallbackMax });
+            if (usage) {
+              latestUsage = usage;
+              updateDiagSnapshot({
+                resolvedMode: usage.mode,
+                resolvedSource: usage.source,
+                diagText: describeUsageSource(usage),
+              });
+              renderUsage(latestUsage);
+            }
           }
         } catch {
           // Ignore non-JSON frames.
@@ -2032,8 +2443,18 @@
         window.clearInterval(pollTimer);
         window.removeEventListener('resize', onResize);
         window.removeEventListener('agyhub-ext:theme-changed', onThemeChanged);
+        if (isDockedTop) {
+          document.removeEventListener('pointerdown', onDocPointerDown);
+          document.removeEventListener('keydown', onDocKeyDown);
+        }
         detachProviderSubscription();
         unsubFetch();
+        if (dockedInline && dockedInline.wrap) {
+          dockedInline.wrap.remove();
+        }
+        if (docked) {
+          docked.release();
+        }
         try {
           if (window.__AGYHUB_TOKEN_HUD_DEBUG__ === debugFn) {
             delete window.__AGYHUB_TOKEN_HUD_DEBUG__;
