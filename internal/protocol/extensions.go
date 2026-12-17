@@ -57,7 +57,7 @@ func DefaultExtensionsConfig() ExtensionsConfig {
 				Source:  ExtensionSourceBuiltin,
 				Scope:   "global",
 				Options: map[string]any{
-					"position":      "top-right",
+					"position":      "docked-top",
 					"warnThreshold": 80,
 					"compact":       false,
 				},
@@ -67,7 +67,7 @@ func DefaultExtensionsConfig() ExtensionsConfig {
 				Source:  ExtensionSourceBuiltin,
 				Scope:   "global",
 				Options: map[string]any{
-					"position":    "top-left",
+					"position":    "docked-top",
 					"updateTitle": true,
 					"accentBar":   true,
 				},
@@ -87,12 +87,14 @@ var allowedThemePresets = map[string]bool{
 }
 
 var allowedHUDPositions = map[string]bool{
+	"docked-top":   true,
 	"top-right":    true,
 	"top-center":   true,
 	"bottom-right": true,
 }
 
 var allowedBadgePositions = map[string]bool{
+	"docked-top":  true,
 	"top-left":    true,
 	"top-right":   true,
 	"bottom-left": true,
@@ -139,7 +141,7 @@ func NormalizeExtensionsConfig(in ExtensionsConfig) ExtensionsConfig {
 
 	// 2. token-hud
 	hudIn, hasHUD := in.Plugins[PluginTokenHUD]
-	hudPos := "top-right"
+	hudPos := "docked-top"
 	warnThreshold := 80
 	hudCompact := false
 	hudEnabled := true
@@ -174,7 +176,7 @@ func NormalizeExtensionsConfig(in ExtensionsConfig) ExtensionsConfig {
 
 	// 3. node-badge
 	badgeIn, hasBadge := in.Plugins[PluginNodeBadge]
-	badgePos := "top-left"
+	badgePos := "docked-top"
 	updateTitle := true
 	accentBar := true
 	badgeEnabled := true

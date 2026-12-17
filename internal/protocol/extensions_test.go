@@ -13,6 +13,12 @@ func TestNormalizeExtensionsConfig(t *testing.T) {
 	if len(def.Plugins) != 3 {
 		t.Fatalf("expected 3 built-in plugins, got %d", len(def.Plugins))
 	}
+	if got := def.Plugins[PluginTokenHUD].Options["position"]; got != "docked-top" {
+		t.Fatalf("expected default token-hud position docked-top, got %v", got)
+	}
+	if got := def.Plugins[PluginNodeBadge].Options["position"]; got != "docked-top" {
+		t.Fatalf("expected default node-badge position docked-top, got %v", got)
+	}
 
 	custom := NormalizeExtensionsConfig(ExtensionsConfig{
 		Enabled: true,

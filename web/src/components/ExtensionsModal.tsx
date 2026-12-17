@@ -38,13 +38,13 @@ function defaultConfig(): ExtensionsConfig {
         enabled: true,
         source: 'builtin',
         scope: 'global',
-        options: { position: 'top-right', warnThreshold: 80, compact: false },
+        options: { position: 'docked-top', warnThreshold: 80, compact: false },
       },
       'node-badge': {
         enabled: true,
         source: 'builtin',
         scope: 'global',
-        options: { position: 'top-left', updateTitle: true, accentBar: true },
+        options: { position: 'docked-top', updateTitle: true, accentBar: true },
       },
     },
   }
@@ -60,12 +60,12 @@ export const ExtensionsModal: React.FC<ExtensionsModalProps> = ({ open, config, 
   const [fontScale, setFontScale] = useState(100)
 
   const [hudEnabled, setHudEnabled] = useState(true)
-  const [hudPosition, setHudPosition] = useState('top-right')
+  const [hudPosition, setHudPosition] = useState('docked-top')
   const [hudWarnThreshold, setHudWarnThreshold] = useState(80)
   const [hudCompact, setHudCompact] = useState(false)
 
   const [badgeEnabled, setBadgeEnabled] = useState(true)
-  const [badgePosition, setBadgePosition] = useState('top-left')
+  const [badgePosition, setBadgePosition] = useState('docked-top')
   const [badgeUpdateTitle, setBadgeUpdateTitle] = useState(true)
   const [badgeAccentBar, setBadgeAccentBar] = useState(true)
 
@@ -83,13 +83,13 @@ export const ExtensionsModal: React.FC<ExtensionsModalProps> = ({ open, config, 
 
     const hud = src.plugins?.['token-hud']
     setHudEnabled(hud?.enabled ?? true)
-    setHudPosition(String(hud?.options?.position ?? 'top-right'))
+    setHudPosition(String(hud?.options?.position ?? 'docked-top'))
     setHudWarnThreshold(Number(hud?.options?.warnThreshold ?? 80))
     setHudCompact(Boolean(hud?.options?.compact ?? false))
 
     const badge = src.plugins?.['node-badge']
     setBadgeEnabled(badge?.enabled ?? true)
-    setBadgePosition(String(badge?.options?.position ?? 'top-left'))
+    setBadgePosition(String(badge?.options?.position ?? 'docked-top'))
     setBadgeUpdateTitle(badge?.options?.updateTitle !== false)
     setBadgeAccentBar(badge?.options?.accentBar !== false)
     setError('')
@@ -366,9 +366,10 @@ export const ExtensionsModal: React.FC<ExtensionsModalProps> = ({ open, config, 
                       onChange={(e) => setHudPosition(e.target.value)}
                       className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs"
                     >
-                      <option value="top-right">右上角（推荐）</option>
-                      <option value="top-center">顶部居中</option>
-                      <option value="bottom-right">右下角</option>
+                      <option value="docked-top">顶部停靠栏（推荐，不遮挡）</option>
+                      <option value="top-right">右上角悬浮</option>
+                      <option value="top-center">顶部居中悬浮</option>
+                      <option value="bottom-right">右下角悬浮</option>
                     </select>
                   </label>
 
@@ -430,9 +431,10 @@ export const ExtensionsModal: React.FC<ExtensionsModalProps> = ({ open, config, 
                       onChange={(e) => setBadgePosition(e.target.value)}
                       className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs"
                     >
-                      <option value="top-left">左上角（推荐）</option>
-                      <option value="top-right">右上角（Token 面板旁）</option>
-                      <option value="bottom-left">左下角</option>
+                      <option value="docked-top">顶部停靠栏（推荐，不遮挡）</option>
+                      <option value="top-left">左上角悬浮</option>
+                      <option value="top-right">右上角悬浮（Token 面板旁）</option>
+                      <option value="bottom-left">左下角悬浮</option>
                     </select>
                   </label>
 
