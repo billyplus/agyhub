@@ -141,7 +141,7 @@
       const node = ctx.node || {};
       const nodeName = node.name || node.hostname || node.id || 'AgyHub Node';
       const osText = node.os || '';
-      const position = (ctx.options && ctx.options.position) || 'top-left';
+      const position = (ctx.options && ctx.options.position) || 'docked-top';
       const updateTitle = (ctx.options && ctx.options.updateTitle) !== false;
       const accentBar = (ctx.options && ctx.options.accentBar) !== false;
       const accent = pickAccent(node.id || nodeName);
@@ -161,6 +161,120 @@
             settingTitle = false;
           }
         }
+      }
+
+      const metaDetails = [
+        `节点: ${nodeName}`,
+        node.hostname ? `主机: ${node.hostname}` : '',
+        node.os ? `系统: ${node.os}${node.arch ? '/' + node.arch : ''}` : '',
+        node.accessMode ? `模式: ${node.accessMode}` : '',
+        '点击可折叠/展开徽章',
+      ].filter(Boolean).join('\n');
+
+      let titleObserver = null;
+      const themeObserver = new MutationObserver(() => syncColorMode && syncColorMode());
+      let syncColorMode = null;
+
+      if (position === 'docked-top' && typeof ctx.acquireDockedBar === 'function') {
+        const docked = ctx.acquireDockedBar();
+        docked.setAccent(accent);
+        docked.setAccentVisible(accentBar);
+
+        const wrap = document.createElement('div');
+        wrap.style.cssText = 'display:inline-flex;align-items:center;min-width:0;max-width:100%;';
+        wrap.innerHTML = `
+          <style>
+            .nb-docked-btn {
+              display: inline-flex;
+              align-items: center;
+              gap: 6px;
+              padding: 2px 7px;
+              border: 1px solid color-mix(in srgb, var(--node-accent, #38bdf8) 38%, transparent);
+              border-radius: 999px;
+              background: color-mix(in srgb, var(--node-accent, #38bdf8) 10%, transparent);
+              color: inherit;
+              font-family: inherit;
+              font-size: 11.5px;
+              font-weight: 600;
+              line-height: 1.25;
+              cursor: pointer;
+              min-width: 0;
+              max-width: 100%;
+            }
+            .nb-docked-btn:hover {
+              background: color-mix(in srgb, var(--node-accent, #38bdf8) 18%, transparent);
+            }
+            .nb-docked-dot {
+              width: 7px;
+              height: 7px;
+              border-radius: 999px;
+              background: var(--node-accent, #38bdf8);
+              box-shadow: 0 0 6px color-mix(in srgb, var(--node-accent, #38bdf8) 70%, transparent);
+              flex-shrink: 0;
+            }
+            .nb-docked-label {
+              overflow: hidden;
+              text-overflow: ellipsis;
+              white-space: nowrap;
+              max-width: 140px;
+            }
+            .nb-docked-os {
+              font-size: 10.5px;
+              font-weight: 500;
+              opacity: 0.72;
+              text-transform: lowercase;
+              flex-shrink: 0;
+            }
+            .nb-docked-btn.minimized .nb-docked-label,
+            .nb-docked-btn.minimized .nb-docked-os {
+              display: none;
+            }
+            .nb-docked-btn.minimized {
+              padding: 4px;
+            }
+            @media (max-width: 520px) {
+              .nb-docked-os { display: none; }
+              .nb-docked-label { max-width: 96px; }
+            }
+          </style>
+          <button type="button" class="nb-docked-btn">
+            <span class="nb-docked-dot" aria-hidden="true"></span>
+            <span class="nb-docked-label"></span>
+            <span class="nb-docked-os"></span>
+          </button>
+        `;
+        const btn = wrap.querySelector('.nb-docked-btn');
+        const labelEl = wrap.querySelector('.nb-docked-label');
+        const osEl = wrap.querySelector('.nb-docked-os');
+        btn.style.setProperty('--node-accent', accent);
+        labelEl.textContent = nodeName;
+        osEl.textContent = osText;
+        osEl.hidden = !osText;
+        btn.title = metaDetails;
+        btn.setAttribute('aria-label', `当前节点 ${nodeName}${osText ? ' ' + osText : ''}，点击折叠或展开`);
+        btn.classList.toggle('minimized', minimized);
+        btn.addEventListener('click', () => {
+          minimized = !minimized;
+          ctx.storage.set('minimized', minimized);
+          btn.classList.toggle('minimized', minimized);
+        });
+        docked.leftSlot.appendChild(wrap);
+
+        ensureTitlePrefix();
+        ctx.onReady(() => {
+          ensureTitlePrefix();
+          const titleEl = document.querySelector('title');
+          if (updateTitle && titleEl) {
+            titleObserver = new MutationObserver(ensureTitlePrefix);
+            titleObserver.observe(titleEl, { childList: true, characterData: true, subtree: true });
+          }
+        });
+
+        return () => {
+          if (titleObserver) titleObserver.disconnect();
+          wrap.remove();
+          docked.release();
+        };
       }
 
       const overlay = ctx.mountShadow({
@@ -188,13 +302,6 @@
       osEl.textContent = osText;
       osEl.hidden = !osText;
 
-      const metaDetails = [
-        `节点: ${nodeName}`,
-        node.hostname ? `主机: ${node.hostname}` : '',
-        node.os ? `系统: ${node.os}${node.arch ? '/' + node.arch : ''}` : '',
-        node.accessMode ? `模式: ${node.accessMode}` : '',
-        '点击可折叠/展开徽章',
-      ].filter(Boolean).join('\n');
       pill.title = metaDetails;
       pill.setAttribute('aria-label', `当前节点 ${nodeName}${osText ? ' ' + osText : ''}，点击折叠或展开`);
 
@@ -216,7 +323,7 @@
         pill.classList.toggle('minimized', minimized);
       });
 
-      function syncColorMode() {
+      syncColorMode = function syncColorModeImpl() {
         const html = document.documentElement;
         const theme = html.getAttribute('data-agyhub-theme');
         const cs = html.style.colorScheme || window.getComputedStyle(html).colorScheme || '';
@@ -226,13 +333,10 @@
         pill.classList.toggle('light', isLight);
         pill.classList.toggle('dark', !isLight);
         pill.classList.toggle('liquid-glass', isLiquidGlass);
-      }
+      };
 
       syncColorMode();
       ensureTitlePrefix();
-
-      let titleObserver = null;
-      const themeObserver = new MutationObserver(syncColorMode);
 
       ctx.onReady(() => {
         ensureTitlePrefix();
