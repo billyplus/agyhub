@@ -210,6 +210,308 @@
     };
   }
 
+  // Shared Docked Top Bar for docked-top plugins (node-badge + token-hud).
+  const DOCKED_BAR_CSS = `
+    :host {
+      all: initial;
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    .bar {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 30px;
+      z-index: 2147483001;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 0 8px 0 10px;
+      background: var(--db-bg, #0f172a);
+      color: var(--db-fg, #f1f5f9);
+      border-bottom: 1px solid var(--db-border, rgba(148, 163, 184, 0.2));
+      font-size: 12px;
+      line-height: 1;
+      user-select: none;
+    }
+    .bar.light {
+      --db-bg: #ffffff;
+      --db-fg: #0f172a;
+      --db-muted: #64748b;
+      --db-border: rgba(100, 116, 139, 0.22);
+      --db-hover: rgba(15, 23, 42, 0.06);
+    }
+    .bar.dark {
+      --db-bg: #0f172a;
+      --db-fg: #f1f5f9;
+      --db-muted: #94a3b8;
+      --db-border: rgba(148, 163, 184, 0.2);
+      --db-hover: rgba(255, 255, 255, 0.08);
+    }
+    .bar.liquid-glass {
+      --db-bg: rgba(24, 25, 29, 0.92);
+      --db-fg: #E3E2E7;
+      --db-muted: #8B91A0;
+      --db-border: rgba(255, 255, 255, 0.12);
+      --db-hover: rgba(170, 199, 255, 0.12);
+      font-family: "Instrument Sans", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+      backdrop-filter: blur(20px) saturate(160%);
+      -webkit-backdrop-filter: blur(20px) saturate(160%);
+    }
+    .bar[hidden] { display: none; }
+    .accent-line {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 2px;
+      background: var(--db-accent, #38bdf8);
+      opacity: 0.9;
+      pointer-events: none;
+    }
+    .accent-line[hidden] { display: none; }
+    .slot-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      flex: 1 1 auto;
+      overflow: hidden;
+    }
+    .slot-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      flex: 0 0 auto;
+      margin-left: auto;
+    }
+    .collapse-btn {
+      width: 20px;
+      height: 20px;
+      border: 0;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--db-muted, #94a3b8);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      font-size: 12px;
+      line-height: 1;
+      padding: 0;
+      flex-shrink: 0;
+    }
+    .collapse-btn:hover,
+    .collapse-btn:focus-visible {
+      background: var(--db-hover, rgba(255, 255, 255, 0.08));
+      color: var(--db-fg, #f1f5f9);
+      outline: none;
+    }
+    .collapsed-strip {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 4px;
+      z-index: 2147483001;
+      border: 0;
+      padding: 0;
+      background: var(--db-accent, #38bdf8);
+      opacity: 0.85;
+      cursor: pointer;
+      transition: height 120ms ease, opacity 120ms ease;
+    }
+    .collapsed-strip:hover {
+      height: 6px;
+      opacity: 1;
+    }
+    .collapsed-strip[hidden] { display: none; }
+  `;
+
+  let dockedBarCtrl = null;
+
+  function ensureDockedBar() {
+    if (dockedBarCtrl) return dockedBarCtrl;
+
+    const holders = new Set();
+    const collapseListeners = new Set();
+    let collapsed = Boolean(storage.get('dockedBar', 'collapsed', false));
+    let destroyed = false;
+
+    const styleEl = document.createElement('style');
+    styleEl.id = 'agyhub-ext-docked-style';
+    styleEl.textContent = `
+      html {
+        box-sizing: border-box !important;
+        padding-top: var(--agyhub-docked-top-h, 0px) !important;
+        height: 100% !important;
+      }
+      body {
+        height: 100% !important;
+        min-height: 0 !important;
+        margin: 0 !important;
+      }
+      body > #root,
+      body > #app {
+        height: 100% !important;
+        min-height: 0 !important;
+      }
+    `;
+
+    const host = document.createElement('div');
+    host.id = 'agyhub-ext-docked-bar';
+    host.setAttribute('data-agyhub-ext-overlay', 'docked-bar');
+    const shadow = host.attachShadow({ mode: 'open', delegatesFocus: true });
+
+    const sheetEl = document.createElement('style');
+    sheetEl.textContent = DOCKED_BAR_CSS;
+    shadow.appendChild(sheetEl);
+
+    const tpl = document.createElement('template');
+    tpl.innerHTML = `
+      <div class="bar dark" role="region" aria-label="AgyHub 顶部状态栏">
+        <div class="accent-line" aria-hidden="true"></div>
+        <div class="slot-left"></div>
+        <div class="slot-right"></div>
+        <button type="button" class="collapse-btn" title="收起顶部状态栏" aria-label="收起顶部状态栏">—</button>
+      </div>
+      <button type="button" class="collapsed-strip" title="点击展开顶部状态栏" aria-label="展开顶部状态栏" hidden></button>
+    `;
+    shadow.appendChild(tpl.content.cloneNode(true));
+
+    const barEl = shadow.querySelector('.bar');
+    const accentLineEl = shadow.querySelector('.accent-line');
+    const leftSlot = shadow.querySelector('.slot-left');
+    const rightSlot = shadow.querySelector('.slot-right');
+    const collapseBtn = shadow.querySelector('.collapse-btn');
+    const stripBtn = shadow.querySelector('.collapsed-strip');
+
+    function applyHeight() {
+      if (destroyed) return;
+      const h = collapsed ? '4px' : '30px';
+      document.documentElement.style.setProperty('--agyhub-docked-top-h', h);
+      barEl.hidden = collapsed;
+      stripBtn.hidden = !collapsed;
+    }
+
+    function syncTheme() {
+      if (destroyed) return;
+      const html = document.documentElement;
+      const theme = html.getAttribute('data-agyhub-theme');
+      const cs = html.style.colorScheme || window.getComputedStyle(html).colorScheme || '';
+      const isLiquidGlass = theme === 'liquid-glass';
+      const isLight = theme === 'soft-light' ||
+        (!isLiquidGlass && cs.includes('light') && !cs.includes('dark') && !html.classList.contains('dark'));
+      barEl.classList.toggle('light', isLight);
+      barEl.classList.toggle('dark', !isLight);
+      barEl.classList.toggle('liquid-glass', isLiquidGlass);
+    }
+
+    function setCollapsed(next) {
+      collapsed = Boolean(next);
+      storage.set('dockedBar', 'collapsed', collapsed);
+      applyHeight();
+      for (const fn of collapseListeners) {
+        try { fn(collapsed); } catch {}
+      }
+    }
+
+    collapseBtn.addEventListener('click', () => setCollapsed(true));
+    stripBtn.addEventListener('click', () => setCollapsed(false));
+
+    const themeObserver = new MutationObserver(syncTheme);
+    const mount = () => {
+      if (destroyed) return;
+      if (document.head && !styleEl.isConnected) {
+        document.head.appendChild(styleEl);
+      } else if (document.documentElement && !styleEl.isConnected) {
+        document.documentElement.appendChild(styleEl);
+      }
+      const target = document.body || document.documentElement;
+      if (target && !host.isConnected) {
+        target.appendChild(host);
+      }
+      applyHeight();
+      syncTheme();
+    };
+
+    if (document.body) {
+      mount();
+    } else {
+      document.addEventListener('DOMContentLoaded', mount, { once: true });
+    }
+    themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['class', 'style', 'data-agyhub-theme'],
+    });
+    window.addEventListener('agyhub-ext:theme-changed', syncTheme);
+
+    function teardown() {
+      if (destroyed) return;
+      destroyed = true;
+      themeObserver.disconnect();
+      window.removeEventListener('agyhub-ext:theme-changed', syncTheme);
+      document.documentElement.style.removeProperty('--agyhub-docked-top-h');
+      styleEl.remove();
+      host.remove();
+      dockedBarCtrl = null;
+    }
+
+    dockedBarCtrl = {
+      leftSlot,
+      rightSlot,
+      barEl,
+      setAccent(color) {
+        if (color) {
+          barEl.style.setProperty('--db-accent', color);
+          stripBtn.style.setProperty('--db-accent', color);
+        }
+      },
+      setAccentVisible(visible) {
+        accentLineEl.hidden = !visible;
+      },
+      isCollapsed: () => collapsed,
+      setCollapsed,
+      onCollapseChange(fn) {
+        if (typeof fn !== 'function') return () => {};
+        collapseListeners.add(fn);
+        return () => collapseListeners.delete(fn);
+      },
+      addHolder(token) {
+        holders.add(token);
+      },
+      releaseHolder(token) {
+        holders.delete(token);
+        if (holders.size === 0) {
+          teardown();
+        }
+      },
+    };
+    return dockedBarCtrl;
+  }
+
+  function acquireDockedBar(pluginId) {
+    const ctrl = ensureDockedBar();
+    const token = Symbol(pluginId || 'plugin');
+    ctrl.addHolder(token);
+    return {
+      leftSlot: ctrl.leftSlot,
+      rightSlot: ctrl.rightSlot,
+      barEl: ctrl.barEl,
+      setAccent: ctrl.setAccent,
+      setAccentVisible: ctrl.setAccentVisible,
+      isCollapsed: ctrl.isCollapsed,
+      setCollapsed: ctrl.setCollapsed,
+      onCollapseChange: ctrl.onCollapseChange,
+      release() {
+        ctrl.releaseHolder(token);
+      },
+    };
+  }
+
   const registry = new Map();
 
   function runPlugin(plugin) {
@@ -228,6 +530,7 @@
         remove: (k) => storage.remove(plugin.id, k),
       },
       mountShadow: (opts) => mountShadow(plugin.id, opts),
+      acquireDockedBar: () => acquireDockedBar(plugin.id),
       onFetchResponse,
       onReady(fn) {
         if (document.readyState === 'loading') {
@@ -281,6 +584,7 @@
     isPluginEnabled,
     register,
     mountShadow,
+    acquireDockedBar,
     onFetchResponse,
     storage,
     refreshConfig,
